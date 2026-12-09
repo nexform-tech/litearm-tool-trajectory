@@ -14,8 +14,9 @@ import math
 import time
 from contextlib import nullcontext
 from datetime import datetime, timezone
-from typing import Callable
+from typing import Callable, Sequence
 
+from .mounting import apply_gravity, validate_gravity
 from .trajectory import Sample, Trajectory
 
 log = logging.getLogger(__name__)
@@ -69,6 +70,7 @@ def record(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     disable_after: bool = False,
+    gravity: Sequence[float] | None = None,
 ) -> Trajectory:
     """Record joint states until ``duration`` elapses or Ctrl+C is pressed.
 
@@ -82,6 +84,8 @@ def record(
         clock: Monotonic clock, injectable for tests.
         sleep: Sleep function, injectable for tests.
         disable_after: Disable the arm afterwards if this call enabled it.
+        gravity: Optional base-frame gravity vector for the mounting; written
+            to the firmware (RAM only) before recording starts.
 
     Returns:
         The recorded trajectory (``source="zero_g"`` or ``"stream"``).
@@ -100,6 +104,8 @@ def record(
             raise ValueError("duration must be a positive number")
     if not (math.isfinite(frame_timeout) and frame_timeout > 0.0):
         raise ValueError("frame_timeout must be a positive number")
+    if gravity is not None:
+        gravity = validate_gravity(gravity)
 
     n_joints = int(getattr(arm, "n", 0) or 0)
     if n_joints <= 0:
@@ -126,6 +132,8 @@ def record(
         return current
 
     try:
+        if gravity is not None:
+            apply_gravity(arm, gravity)
         if zero_g and not bool(getattr(initial_state, "enabled", False)):
             arm.enable()
             enabled_by_us = True

@@ -47,6 +47,22 @@ litearm-tool-trajectory play teach.jsonl --port /dev/ttyACM0 --speed 0.5
 
 The player moves to the first sample with `movej_sync`, then streams the trajectory to `Arm.joint_follow` at 100 Hz (rates below the 10 Hz command watchdog are rejected), and finishes with a `movej` hold at the last target. `--no-approach`, `--no-hold`, `--kp`, `--kd` (scalar or one value per joint), `--loops` and `--disable-after` adjust the behavior.
 
+### Mounting orientation
+
+The firmware compensates gravity from a base-frame gravity vector. Configure the physical mounting once; `record` and `play` apply it before any motion:
+
+```bash
+litearm-tool-trajectory mount set upright          # (0, 0, -9.81)
+litearm-tool-trajectory mount set inverted         # ceiling: (0, 0, 9.81)
+litearm-tool-trajectory mount set 0,-9.81,0        # arbitrary base-frame vector
+litearm-tool-trajectory mount show
+litearm-tool-trajectory mount clear
+```
+
+Without any configuration the tool uses the **upright** preset `(0, 0, -9.81)`. A configured value is stored in `~/.config/litearm-tool-trajectory/config.json` (override the path with `LITEARM_TOOL_TRAJECTORY_CONFIG`) and written to the arm with `Arm.set_gravity_vector()` — **RAM only, never flash**. Override it per run with `--mount upright|inverted|ceiling` or `--gravity gx,gy,gz`; `--no-mount` leaves the firmware's current vector untouched.
+
+For an arbitrary orientation, express world gravity in the base frame: `g_base = R_base_to_world.T @ [0, 0, -9.81]`. The SDK does not document the firmware unit, so read back the current vector (`get_ff_scalar(6, 0..2)`) before overriding it.
+
 ### Inspect
 
 ```bash
@@ -83,6 +99,7 @@ finally:
 - `record` enables the arm when needed to enter zero-gravity mode. `--disable-after` disables it again only if this tool enabled it.
 - Playback must keep resending `joint_follow`; stopping without a hold drops the firmware into fail-soft after 0.1 s. By default the player attempts a final `movej` hold, including on Ctrl+C (`--no-hold` disables it, and no hold is possible if playback fails before the first command).
 - The firmware clamps `joint_follow` targets to the soft limits and slews them with its own joint-follow speed table; `dq` is a velocity reference, not a rate limit.
+- Set the mounting vector to match the physical installation. A wrong gravity vector makes `joint_follow` compensation push the arm the wrong way; the value stays in RAM until power-off or another tool changes it.
 - Check the workspace before playback: the approach to the first sample and the final hold are real motions.
 
 ## Trajectory format

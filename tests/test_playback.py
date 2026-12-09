@@ -207,6 +207,16 @@ def test_play_approach_failure_still_disables_when_requested() -> None:
     assert arm.enabled is False
 
 
+def test_play_applies_mounting_gravity() -> None:
+    clock = FakeClock()
+    arm = FakeArm(clock, n=2, enabled=True)
+
+    play(arm, make_trajectory(), rate_hz=100.0, approach=False,
+         gravity=(0.0, -9.81, 0.0), clock=clock, sleep=clock.sleep)
+
+    assert arm.gravity_calls == [(0.0, -9.81, 0.0)]
+
+
 def test_play_interrupt_during_first_tick_still_holds() -> None:
     clock = FakeClock()
     arm = FakeArm(clock, n=2, enabled=True)

@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Sequence
 
+from .mounting import apply_gravity, validate_gravity
 from .trajectory import Trajectory
 
 log = logging.getLogger(__name__)
@@ -97,6 +98,7 @@ def play(
     sleep: Callable[[float], None] = time.sleep,
     disable_after: bool = False,
     fault_check_every: int = 10,
+    gravity: Sequence[float] | None = None,
 ) -> PlaybackStats:
     """Stream ``trajectory`` to the arm with ``joint_follow`` at ``rate_hz``.
 
@@ -118,6 +120,8 @@ def play(
         sleep: Sleep function, injectable for tests.
         disable_after: Disable the arm afterwards if this call enabled it.
         fault_check_every: Poll the cached state every N frames; 0 disables.
+        gravity: Optional base-frame gravity vector for the mounting; written
+            to the firmware (RAM only) before playback starts.
 
     Returns:
         Playback statistics.
@@ -141,6 +145,8 @@ def play(
         raise ValueError("approach_speed must be within 0..1")
     if not 0.0 <= hold_speed <= 1.0:
         raise ValueError("hold_speed must be within 0..1")
+    if gravity is not None:
+        gravity = validate_gravity(gravity)
 
     n_joints = int(getattr(arm, "n", 0) or 0)
     if n_joints <= 0:
@@ -175,6 +181,8 @@ def play(
         if initial is not None and getattr(initial, "faulted", False):
             raise PlaybackError(
                 "arm is faulted: " + str(getattr(initial, "fault_detail", "")))
+        if gravity is not None:
+            apply_gravity(arm, gravity)
         if not bool(getattr(initial, "enabled", False)):
             arm.enable()
             enabled_by_us = True

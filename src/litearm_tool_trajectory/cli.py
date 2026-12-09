@@ -7,6 +7,17 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
+from .mounting import (
+    MOUNT_PRESETS,
+    MountingError,
+    clear_config,
+    config_path,
+    format_gravity,
+    gravity_for_mount,
+    load_config_gravity,
+    parse_gravity,
+    save_config_gravity,
+)
 from .playback import MIN_STREAM_RATE_HZ, PlaybackError, play
 from .recording import RecordingError, record
 from .trajectory import Trajectory, TrajectoryFormatError
@@ -66,6 +77,46 @@ def _float_list(text: str) -> list[float]:
             f"not a number list: {text!r}") from None
 
 
+def _mount_preset(text: str) -> tuple[float, float, float]:
+    try:
+        return gravity_for_mount(text)
+    except MountingError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _gravity_vector(text: str) -> tuple[float, float, float]:
+    try:
+        return parse_gravity(text)
+    except MountingError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _resolve_gravity(args: argparse.Namespace) -> tuple[float, float, float] | None:
+    """CLI override, else the configured mount, else upright; ``--no-mount`` skips."""
+    if args.no_mount:
+        return None
+    if args.mount is not None:
+        return args.mount
+    if args.gravity is not None:
+        return args.gravity
+    configured = load_config_gravity()
+    return MOUNT_PRESETS["upright"] if configured is None else configured
+
+
+def _add_mount_args(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group()
+    presets = ",".join(sorted(MOUNT_PRESETS))
+    group.add_argument(
+        "--mount", type=_mount_preset, metavar="{" + presets + "}",
+        help=f"mounting preset ({presets}); written to the firmware, RAM only")
+    group.add_argument(
+        "--gravity", type=_gravity_vector, metavar="GX,GY,GZ",
+        help="base-frame gravity vector for an arbitrary mounting")
+    group.add_argument(
+        "--no-mount", action="store_true",
+        help="ignore the configured default mounting")
+
+
 def _print_trajectory(trajectory: Trajectory) -> None:
     measured = trajectory.measured_rate_hz
     rate = f", recorded at {trajectory.rate_hz:g} Hz" if trajectory.rate_hz else ""
@@ -81,10 +132,14 @@ def _print_trajectory(trajectory: Trajectory) -> None:
 
 
 def _cmd_record(args: argparse.Namespace) -> int:
+    gravity = _resolve_gravity(args)
     arm = _open_arm(args.port, require_joint_follow=False)
     try:
         firmware = getattr(arm, "firmware", None)
         print(f"connected: {firmware or 'unknown firmware'}", file=sys.stderr)
+        if gravity is not None:
+            print(f"mount gravity: {format_gravity(gravity)} (RAM only)",
+                  file=sys.stderr)
         if args.no_zero_g:
             print("recording joint states; press Ctrl+C to stop", file=sys.stderr)
         elif args.duration is None:
@@ -100,6 +155,7 @@ def _cmd_record(args: argparse.Namespace) -> int:
                 duration=args.duration,
                 frame_timeout=args.frame_timeout,
                 disable_after=args.disable_after,
+                gravity=gravity,
             )
         except RecordingError as exc:
             if exc.trajectory is not None:
@@ -124,8 +180,12 @@ def _cmd_record(args: argparse.Namespace) -> int:
 def _cmd_play(args: argparse.Namespace) -> int:
     trajectory = Trajectory.load(args.trajectory)
     _print_trajectory(trajectory)
+    gravity = _resolve_gravity(args)
     arm = _open_arm(args.port, require_joint_follow=True)
     try:
+        if gravity is not None:
+            print(f"mount gravity: {format_gravity(gravity)} (RAM only)",
+                  file=sys.stderr)
         stats = play(
             arm,
             trajectory,
@@ -139,6 +199,7 @@ def _cmd_play(args: argparse.Namespace) -> int:
             hold=not args.no_hold,
             hold_speed=args.hold_speed,
             disable_after=args.disable_after,
+            gravity=gravity,
         )
     finally:
         arm.close()
@@ -150,6 +211,34 @@ def _cmd_play(args: argparse.Namespace) -> int:
 
 def _cmd_info(args: argparse.Namespace) -> int:
     _print_trajectory(Trajectory.load(args.trajectory))
+    return 0
+
+
+def _cmd_mount(args: argparse.Namespace) -> int:
+    if args.mount_command == "show":
+        gravity = load_config_gravity()
+        if gravity is None:
+            print(f"mount gravity: "
+                  f"{format_gravity(MOUNT_PRESETS['upright'])}  "
+                  f"[built-in default: upright]")
+        else:
+            print(f"mount gravity: {format_gravity(gravity)}  "
+                  f"[{config_path()}]")
+        return 0
+    if args.mount_command == "set":
+        try:
+            gravity = gravity_for_mount(args.value)
+        except MountingError as preset_exc:
+            try:
+                gravity = parse_gravity(args.value)
+            except MountingError:
+                raise preset_exc from None
+        path = save_config_gravity(gravity)
+        print(f"default mount saved: gravity={format_gravity(gravity)} -> {path}")
+        return 0
+    removed = clear_config()
+    print("default mount cleared; falling back to upright"
+          if removed else "no configured mount; already using upright")
     return 0
 
 
@@ -177,6 +266,7 @@ def _build_parser() -> argparse.ArgumentParser:
                      help="do not enter zero-gravity hand-guiding")
     rec.add_argument("--disable-after", action="store_true",
                      help="disable the arm afterwards if this tool enabled it")
+    _add_mount_args(rec)
     rec.set_defaults(func=_cmd_record)
 
     ply = sub.add_parser("play", help="replay a trajectory with joint_follow")
@@ -207,11 +297,25 @@ def _build_parser() -> argparse.ArgumentParser:
                           "(default: 0.3)")
     ply.add_argument("--disable-after", action="store_true",
                      help="disable the arm afterwards if this tool enabled it")
+    _add_mount_args(ply)
     ply.set_defaults(func=_cmd_play)
 
     inf = sub.add_parser("info", help="show trajectory metadata")
     inf.add_argument("trajectory", type=Path, help="trajectory file")
     inf.set_defaults(func=_cmd_info)
+
+    mnt = sub.add_parser(
+        "mount", help="show or set the default mounting orientation")
+    mnt_sub = mnt.add_subparsers(dest="mount_command", required=True)
+    mnt_show = mnt_sub.add_parser("show", help="show the configured default")
+    mnt_show.set_defaults(func=_cmd_mount)
+    mnt_set = mnt_sub.add_parser(
+        "set", help="save a preset or gravity vector as the default")
+    mnt_set.add_argument(
+        "value", help="preset (upright|inverted|ceiling) or gx,gy,gz")
+    mnt_set.set_defaults(func=_cmd_mount)
+    mnt_clear = mnt_sub.add_parser("clear", help="remove the default")
+    mnt_clear.set_defaults(func=_cmd_mount)
 
     return parser
 

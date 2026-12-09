@@ -82,6 +82,8 @@ class FakeArm:
         self.zero_g_error: Exception | None = None
         self.movej_error: Exception | None = None
         self.joint_follow_error: Exception | None = None
+        self.gravity_error: Exception | None = None
+        self.gravity_calls: list[tuple[float, float, float]] = []
         self._last_stamp = 0.0
         self._last = FakeState(
             [q_start] * n, [0.0] * n, enabled=enabled, faulted=self.faulted)
@@ -141,6 +143,11 @@ class FakeArm:
 
     def movej(self, q, speed: float = 1.0) -> None:
         self.movej_calls.append((list(q), float(speed)))
+
+    def set_gravity_vector(self, g) -> None:
+        if self.gravity_error is not None:
+            raise self.gravity_error
+        self.gravity_calls.append(tuple(float(v) for v in g))
 
     def close(self) -> None:
         self.close_calls += 1

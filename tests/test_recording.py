@@ -2,6 +2,7 @@ import threading
 
 import pytest
 
+from litearm_tool_trajectory.mounting import MountingError
 from litearm_tool_trajectory.recording import RecordingError, record
 
 from _fakes import FakeArm, FakeClock
@@ -134,6 +135,28 @@ def test_record_attaches_partial_trajectory_on_error() -> None:
     assert len(partial.samples) == 2
     assert "after 2 samples" in str(excinfo.value)
     assert arm.zero_g_exit == 1
+
+
+def test_record_applies_mounting_gravity() -> None:
+    clock = FakeClock()
+    arm = FakeArm(clock, n=2)
+
+    record(arm, rate_hz=100.0, duration=0.03, gravity=(0.0, -9.81, 0.0),
+           clock=clock, sleep=clock.sleep)
+
+    assert arm.gravity_calls == [(0.0, -9.81, 0.0)]
+
+
+def test_record_rejects_invalid_gravity_before_touching_arm() -> None:
+    clock = FakeClock()
+    arm = FakeArm(clock, n=2)
+
+    with pytest.raises(MountingError):
+        record(arm, rate_hz=100.0, gravity=(0.0, 0.0, 0.0),
+               clock=clock, sleep=clock.sleep)
+
+    assert arm.get_state_calls == 0
+    assert arm.gravity_calls == []
 
 
 def test_record_zero_g_failure_still_disables_when_requested() -> None:

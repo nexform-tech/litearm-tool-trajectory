@@ -4,6 +4,10 @@ import pytest
 
 import litearm_tool_trajectory.cli as cli_mod
 from litearm_tool_trajectory.cli import _build_parser, _stream_rate, main
+from litearm_tool_trajectory.mounting import (
+    load_config_gravity,
+    save_config_gravity,
+)
 from litearm_tool_trajectory.playback import _expand_gains
 from litearm_tool_trajectory.recording import RecordingError
 from litearm_tool_trajectory.trajectory import Sample, Trajectory
@@ -71,6 +75,122 @@ def test_play_stream_rate_enforces_watchdog() -> None:
         _stream_rate("5")
     assert _stream_rate("10") == 10.0
     assert _stream_rate("100") == 100.0
+
+
+def test_mount_arguments_parse_and_are_mutually_exclusive() -> None:
+    parser = _build_parser()
+
+    rec = parser.parse_args(["record", "--out", "t.jsonl", "--mount", "upright"])
+    assert rec.mount == (0.0, 0.0, -9.81)
+    assert rec.gravity is None
+
+    ply = parser.parse_args(["play", "t.jsonl", "--gravity", "0,-9.81,0"])
+    assert ply.gravity == (0.0, -9.81, 0.0)
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["record", "--out", "t.jsonl", "--mount", "upright", "--no-mount"])
+
+
+def test_mount_config_roundtrip(tmp_path, capsys, monkeypatch) -> None:
+    cfg = tmp_path / "config.json"
+    monkeypatch.setenv("LITEARM_TOOL_TRAJECTORY_CONFIG", str(cfg))
+
+    assert main(["mount", "set", "0,-9.81,0"]) == 0
+    assert cfg.exists()
+    assert "default mount saved" in capsys.readouterr().out
+
+    assert main(["mount", "show"]) == 0
+    assert "-9.81" in capsys.readouterr().out
+
+    assert main(["mount", "clear"]) == 0
+    assert not cfg.exists()
+    assert main(["mount", "show"]) == 0
+    assert "(0, 0, -9.81)" in capsys.readouterr().out
+
+
+def test_mount_show_defaults_to_upright(tmp_path, capsys, monkeypatch) -> None:
+    monkeypatch.setenv(
+        "LITEARM_TOOL_TRAJECTORY_CONFIG", str(tmp_path / "missing.json"))
+
+    assert main(["mount", "show"]) == 0
+
+    out = capsys.readouterr().out
+    assert "(0, 0, -9.81)" in out
+    assert "upright" in out
+
+
+def test_mount_set_accepts_preset(tmp_path, monkeypatch) -> None:
+    cfg = tmp_path / "config.json"
+    monkeypatch.setenv("LITEARM_TOOL_TRAJECTORY_CONFIG", str(cfg))
+
+    assert main(["mount", "set", "upright"]) == 0
+
+    assert load_config_gravity(cfg) == (0.0, 0.0, -9.81)
+
+
+def test_mount_set_rejects_unknown_name(tmp_path, capsys, monkeypatch) -> None:
+    cfg = tmp_path / "config.json"
+    monkeypatch.setenv("LITEARM_TOOL_TRAJECTORY_CONFIG", str(cfg))
+
+    assert main(["mount", "set", "sideways"]) == 1
+
+    assert "unknown mount" in capsys.readouterr().err
+    assert not cfg.exists()
+
+
+def test_record_uses_configured_mount(tmp_path, monkeypatch) -> None:
+    cfg = tmp_path / "config.json"
+    save_config_gravity((0.0, -9.81, 0.0), cfg)
+    monkeypatch.setenv("LITEARM_TOOL_TRAJECTORY_CONFIG", str(cfg))
+    captured: dict = {}
+
+    class DummyArm:
+        firmware = "LitearmTest"
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli_mod, "_open_arm", lambda *a, **k: DummyArm())
+
+    def fake_record(*args, **kwargs):
+        captured.update(kwargs)
+        raise RecordingError("stop")
+
+    monkeypatch.setattr(cli_mod, "record", fake_record)
+    out = str(tmp_path / "t.jsonl")
+
+    assert main(["record", "--out", out]) == 1
+    assert captured["gravity"] == (0.0, -9.81, 0.0)
+
+    assert main(["record", "--out", out, "--no-mount"]) == 1
+    assert captured["gravity"] is None
+
+    assert main(["record", "--out", out, "--mount", "inverted"]) == 1
+    assert captured["gravity"] == (0.0, 0.0, 9.81)
+
+
+def test_record_defaults_to_upright_mount(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv(
+        "LITEARM_TOOL_TRAJECTORY_CONFIG", str(tmp_path / "missing.json"))
+    captured: dict = {}
+
+    class DummyArm:
+        firmware = "LitearmTest"
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli_mod, "_open_arm", lambda *a, **k: DummyArm())
+
+    def fake_record(*args, **kwargs):
+        captured.update(kwargs)
+        raise RecordingError("stop")
+
+    monkeypatch.setattr(cli_mod, "record", fake_record)
+
+    assert main(["record", "--out", str(tmp_path / "t.jsonl")]) == 1
+    assert captured["gravity"] == (0.0, 0.0, -9.81)
 
 
 def test_record_saves_partial_trajectory_on_error(tmp_path, capsys, monkeypatch) -> None:

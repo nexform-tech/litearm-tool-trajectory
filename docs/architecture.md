@@ -16,15 +16,18 @@ streams it to the firmware joint-follow servo loop.
 | Component | Responsibility | Depends on |
 |---|---|---|
 | `trajectory.py` | `Sample`/`Trajectory` model, JSON Lines persistence, interpolation | stdlib only |
+| `mounting.py` | Gravity-vector presets, validation, XDG config persistence, `set_gravity_vector` application | stdlib only |
 | `recording.py` | Fixed-rate `get_state(refresh=True)` sampling, zero-g session, enable bookkeeping | an `Arm`-compatible object |
 | `playback.py` | Tick-indexed resampling, `joint_follow` streaming, approach and final hold | an `Arm`-compatible object |
-| `cli.py` | `record` / `play` / `info` commands, lazy SDK import | trajectory, recording, playback |
+| `cli.py` | `record` / `play` / `info` / `mount` commands, lazy SDK import | trajectory, mounting, recording, playback |
 
 The `Arm`-compatible object is duck-typed (see `tests/_fakes.py`), so the core
 modules import no hardware SDK and the tests run without a robot.
 
 ## Data flow
 
+0. **Mounting**: CLI/config/API gravity vector → `Arm.set_gravity_vector()` →
+   firmware gravity feed-forward (RAM only, never flash).
 1. **Record**: `Arm.get_state(refresh=True)` → `RobotState.q/dq` plus the `Msg`
    timestamp → `Trajectory` samples with times relative to the first sample →
    JSON Lines file.
@@ -56,3 +59,7 @@ only paces the ticks.
 - The SDK is imported lazily by the CLI; `record` only needs `zero_g` /
   `get_state`, while `play` checks for `joint_follow` and reports the version
   requirement.
+- Mounting is a base-frame gravity vector stored in RAM (never flash) and
+  persisted as a small XDG config (`LITEARM_TOOL_TRAJECTORY_CONFIG` overrides
+  the path); the built-in default is upright, CLI flags override it per run,
+  and `--no-mount` opts out entirely.

@@ -1,29 +1,106 @@
 [English](README.md) | 简体中文
 
-litearm-tool-trajectory 是面向 LiteArm 使用者的 Python 工具，用于录制关节轨迹并回放。当前仓库只有骨架：录制与回放尚未实现。
+litearm-tool-trajectory 录制 LiteArm 关节轨迹，并通过固件的 joint-follow 伺服环回放。
 
 # litearm-tool-trajectory
 
 ## 状态
 
-包骨架、CI 与仓库标准已就位。尚无公开的轨迹 API。
+录制、存储与回放均已实现。CLI（`record`、`play`、`info`）与 Python API 共用同一种 JSON Lines 轨迹格式。
+
+## 依赖
+
+- Python 3.10 或更高版本
+- 访问硬件需要 [litearm-python](https://github.com/nexform-tech/litearm-python) **v2.5.0 或更新版本**。PyPI 上的版本较旧，没有 `Arm.joint_follow`，请从 GitHub 安装：
+  ```bash
+  pip install "litearm-python @ git+https://github.com/nexform-tech/litearm-python"
+  ```
+- 回放需要固件实现 `CMD_JOINT_FOLLOW`（`0x08`）。旧固件会回 `ERR{0x08,0x00}`，不会静默失败。
+
+本工具本身没有运行时依赖；测试套件使用假臂，不需要硬件。
 
 ## 安装
 
 ```bash
 cd litearm-tool-trajectory
 python -m pip install -e ".[test]"
+
+# 可选：同一步安装 GitHub 上的 SDK
+python -m pip install -e ".[test,robot]"
 ```
 
 ## 用法
 
+### 录制（零重力拖动示教）
+
 ```bash
-python -c "import litearm_tool_trajectory; print(litearm_tool_trajectory.__version__)"
+litearm-tool-trajectory record --out teach.jsonl --port /dev/ttyACM0
 ```
+
+需要时工具会自动使能机械臂并进入零重力拖动模式；拖动机械臂，按 Ctrl+C 结束。关节状态以 100 Hz（被动状态流频率）采样。`--no-zero-g` 用于纯状态记录；`--duration S` 按固定时长录制。如果录制中途出错但已经采到样本，CLI 仍会把部分轨迹保存到 `--out`。
+
+### 回放
+
+```bash
+litearm-tool-trajectory play teach.jsonl --port /dev/ttyACM0 --speed 0.5
+```
+
+回放器先用 `movej_sync` 移到第一个样本，再以 100 Hz 把轨迹流式下发给 `Arm.joint_follow`（低于 10 Hz 命令看门狗的频率会被拒绝），结束时用 `movej` 保持在最后一个目标。可用 `--no-approach`、`--no-hold`、`--kp`、`--kd`（标量或逐关节值）、`--loops`、`--disable-after` 调整行为。
+
+### 查看信息
+
+```bash
+litearm-tool-trajectory info teach.jsonl
+```
+
+`python -m litearm_tool_trajectory ...` 与命令行脚本等价。
+
+### Python API
+
+```python
+import litearm
+from litearm_tool_trajectory import Trajectory, record, play
+
+# 录制
+arm = litearm.Arm().connect("/dev/ttyACM0")
+try:
+    trajectory = record(arm, rate_hz=100)  # Ctrl+C 结束
+    trajectory.save("teach.jsonl")
+finally:
+    arm.close()
+
+# 回放
+trajectory = Trajectory.load("teach.jsonl")
+arm = litearm.Arm().connect("/dev/ttyACM0")
+try:
+    play(arm, trajectory, rate_hz=100, speed=1.0)
+finally:
+    arm.close()
+```
+
+## 安全提示
+
+- `record` 进入零重力模式前会按需使能机械臂。`--disable-after` 仅当是本工具使能时才会在结束后失能。
+- 回放必须持续重发 `joint_follow`；若不保持，固件在 0.1 s 后进入 fail-soft。默认情况下回放器会尝试最后的 `movej` 保持，按 Ctrl+C 时也一样（`--no-hold` 可关闭；首帧命令前就失败时无法保持）。
+- 固件会把 `joint_follow` 的目标钳到软限位，并按自己的 joint-follow 速度表平滑；`dq` 是速度参考，不是限速。
+- 回放前确认工作空间：移到第一个样本和最后保持都是真实运动。
+
+## 轨迹格式
+
+JSON Lines：一行元数据，随后每个样本一行。
+
+```json
+{"type": "meta", "format": "litearm-tool-trajectory", "version": 1, "n_joints": 7, "rate_hz": 100.0, "source": "zero_g", "created": "...", "firmware": "Litearm..."}
+{"type": "sample", "t": 0.0, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "dq": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
+```
+
+时间单位为秒，相对第一个样本；`q` 单位为弧度，`dq` 为弧度每秒。
 
 ## 文档
 
 - [文档索引](docs/index.zh-CN.md)
+- [架构](docs/architecture.zh-CN.md)
+- [安装](docs/setup.zh-CN.md)
 
 ## 许可证
 

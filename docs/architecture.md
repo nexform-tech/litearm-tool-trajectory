@@ -6,25 +6,41 @@ This document describes the architecture of litearm-tool-trajectory for develope
 
 ## Context
 
-The repository records LiteArm joint trajectories and plays them back. Only the
-package skeleton exists today: it exports the package version and nothing else.
-Recording, storage, and playback are not implemented.
+The repository records LiteArm joint trajectories and plays them back. Recording
+samples the SDK's 100 Hz passive state stream (optionally inside the firmware
+zero-gravity hand-guiding mode). Playback resamples the stored trajectory and
+streams it to the firmware joint-follow servo loop.
 
 ## Components
 
 | Component | Responsibility | Depends on |
 |---|---|---|
-| `litearm_tool_trajectory` | Public Python package | Python 3.10+ |
+| `trajectory.py` | `Sample`/`Trajectory` model, JSON Lines persistence, interpolation | stdlib only |
+| `recording.py` | Fixed-rate `get_state(refresh=True)` sampling, zero-g session, enable bookkeeping | an `Arm`-compatible object |
+| `playback.py` | Tick-indexed resampling, `joint_follow` streaming, approach and final hold | an `Arm`-compatible object |
+| `cli.py` | `record` / `play` / `info` commands, lazy SDK import | trajectory, recording, playback |
+
+The `Arm`-compatible object is duck-typed (see `tests/_fakes.py`), so the core
+modules import no hardware SDK and the tests run without a robot.
 
 ## Data flow
 
-No data path exists yet. A recorded trajectory will flow from the robot SDK into
-a storage format and back to the robot on playback; both ends are undecided.
+1. **Record**: `Arm.get_state(refresh=True)` → `RobotState.q/dq` plus the `Msg`
+   timestamp → `Trajectory` samples with times relative to the first sample →
+   JSON Lines file.
+2. **Play**: JSON Lines → `Trajectory.sample_at(t)` (linear interpolation) →
+   `Arm.joint_follow(q, dq·speed, kp, kd)` at `rate_hz` → firmware servo loop.
+   The firmware computes gravity/limit feed-forward and slews the reference.
+
+The playback sample phase is driven by the tick index, not by wall-clock time,
+so scheduling jitter cannot drop the final trajectory sample; the wall clock
+only paces the ticks.
 
 ## Boundaries
 
 - This repository holds trajectory recording and playback logic.
-- Robot transport and hardware control stay in `litearm-python`.
+- Robot transport and hardware control stay in `litearm-python` (v2.5+ for
+  `Arm.joint_follow`).
 - Topic and camera capture into MCAP or LeRobot datasets stays in
   `litearm-tool-record`.
 
@@ -32,3 +48,11 @@ a storage format and back to the robot on playback; both ends are undecided.
 
 - Python package with a `src/` layout, so editable installs do not pick up
   unrelated working-directory modules.
+- JSON Lines storage: streaming-friendly, human-readable, and writable without
+  third-party dependencies.
+- Playback uses the firmware joint-follow loop instead of PC-side control, so
+  gravity compensation, soft-limit clamping and reference slewing stay in the
+  firmware.
+- The SDK is imported lazily by the CLI; `record` only needs `zero_g` /
+  `get_state`, while `play` checks for `joint_follow` and reports the version
+  requirement.

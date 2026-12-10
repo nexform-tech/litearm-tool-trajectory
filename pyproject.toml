@@ -15,9 +15,16 @@ dependencies = []
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
+# The SDK is not on PyPI at v2.5+, and joint_follow needs v2.5+: install it from
+# GitHub with `pip install -e ".[robot]"`.
+robot = ["litearm-python @ git+https://github.com/nexform-tech/litearm-python"]
+
+[project.scripts]
+litearm-tool-trajectory = "litearm_tool_trajectory.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src", "tests"]

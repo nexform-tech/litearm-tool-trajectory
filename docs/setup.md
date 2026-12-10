@@ -24,7 +24,17 @@ Run from the repository root:
 pytest
 ```
 
-Expected result: one test passes.
+Expected result: the full test suite passes. The tests use a fake arm and need
+no hardware or litearm SDK.
+
+## 3. Optional: install the robot SDK
+
+Hardware access needs `litearm-python` v2.5.0 or newer. The PyPI release is
+older and has no `Arm.joint_follow`, so install it from GitHub:
+
+```bash
+python -m pip install -e ".[robot]"
+```
 
 ## Troubleshooting
 
@@ -32,3 +42,8 @@ Expected result: one test passes.
 
 The package is installed in editable mode from `src/`. Re-run the install
 command from the repository root.
+
+**`litearm SDK not found` when running `record` or `play`**
+
+Install the SDK from GitHub as shown above, then retry.
+

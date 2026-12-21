@@ -50,7 +50,7 @@ def test_play_streams_joint_follow_at_100hz_and_holds() -> None:
     assert q2 == pytest.approx([2.0, 2.0])
     assert dq2 == pytest.approx([4.0, 4.0])
 
-    assert arm.movej_sync_calls == [([2.0, 2.0], 0.3)]
+    assert arm.movej_calls == [([2.0, 2.0], 0.3)]
 
 
 def test_play_speed_scales_time_and_velocity() -> None:
@@ -66,7 +66,7 @@ def test_play_speed_scales_time_and_velocity() -> None:
     assert arm.joint_follow_calls[0][0] == pytest.approx([0.0, 0.0])
     assert arm.joint_follow_calls[1][0] == pytest.approx([2.0, 2.0])
     assert arm.joint_follow_calls[1][1] == pytest.approx([8.0, 8.0])
-    assert arm.movej_sync_calls == [([2.0, 2.0], 0.3)]
+    assert arm.movej_calls == [([2.0, 2.0], 0.3)]
 
 
 def test_play_approaches_first_sample() -> None:
@@ -77,8 +77,8 @@ def test_play_approaches_first_sample() -> None:
     play(arm, trajectory, rate_hz=100.0, approach=True, approach_speed=0.4,
          clock=clock, sleep=clock.sleep)
 
-    assert arm.movej_sync_calls[0] == ([0.0, 0.0], 0.4)
-    assert arm.movej_sync_calls[-1] == ([2.0, 2.0], 0.3)
+    assert arm.movej_sync_calls == [([0.0, 0.0], 0.4)]
+    assert arm.movej_calls == [([2.0, 2.0], 0.3)]
 
 
 def test_play_custom_gains_are_expanded() -> None:
@@ -227,4 +227,4 @@ def test_play_interrupt_during_first_tick_still_holds() -> None:
 
     assert stats.interrupted is True
     assert stats.frames == 0
-    assert arm.movej_sync_calls == [([0.0, 0.0], 0.3)]
+    assert arm.movej_calls == [([0.0, 0.0], 0.3)]

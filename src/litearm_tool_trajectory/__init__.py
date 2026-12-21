@@ -6,7 +6,7 @@ from .mounting import (
     gravity_for_mount,
     parse_gravity,
 )
-from .playback import PlaybackError, PlaybackStats, play
+from .playback import PlaybackError, PlaybackProgress, PlaybackStats, play
 from .recording import RecordingError, record
 from .trajectory import Sample, Trajectory, TrajectoryFormatError
 
@@ -20,6 +20,7 @@ __all__ = [
     "RecordingError",
     "record",
     "PlaybackError",
+    "PlaybackProgress",
     "PlaybackStats",
     "play",
     "MOUNT_PRESETS",

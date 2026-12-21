@@ -94,6 +94,17 @@ finally:
     arm.close()
 ```
 
+### Embedding API
+
+`play()` and `record()` are also meant to be called from another application:
+
+- `record(..., on_sample=cb, max_samples=N)` reports each captured `Sample` and stops cleanly once `max_samples` is reached.
+- `play(..., get_state=cached_state, on_progress=cb, approach_tolerance_rad=..., hold_tolerance_rad=...)`:
+  - `on_progress` receives `PlaybackProgress(phase, sample_index, sample_total, elapsed_ms, duration_ms)` for the approach, stream (first tick, every 10 frames, last tick) and hold phases; exceptions raised by the callback are logged and ignored.
+  - `get_state` lets the caller supply cached state (no extra serial reads); when given, the hold targets the measured position and approach/hold timeouts tolerate a residual up to the tolerance while the arm is enabled and not faulted.
+  - Approach and hold moves size `arm.move_timeout` from the travel distance (slowest joint 1.75 rad/s) and restore it afterwards.
+  - Failures raise `PlaybackError` with `stage` (`precondition` / `approach` / `stream` / `hold`), `sample_index`, `sample_total`, `elapsed_ms` and `cause`; SDK `TransportError` is re-raised unwrapped. A failed stream or a fault never sends the hold move.
+
 ## Safety notes
 
 - `record` enables the arm when needed to enter zero-gravity mode. `--disable-after` disables it again only if this tool enabled it.

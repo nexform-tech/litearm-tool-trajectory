@@ -17,8 +17,8 @@ streams it to the firmware joint-follow servo loop.
 |---|---|---|
 | `trajectory.py` | `Sample`/`Trajectory` model, JSON Lines persistence, interpolation | stdlib only |
 | `mounting.py` | Gravity-vector presets, validation, XDG config persistence, `set_gravity_vector` application | stdlib only |
-| `recording.py` | Fixed-rate `get_state(refresh=True)` sampling, zero-g session, enable bookkeeping | an `Arm`-compatible object |
-| `playback.py` | Tick-indexed resampling, `joint_follow` streaming, approach and final hold | an `Arm`-compatible object |
+| `recording.py` | Fixed-rate `get_state(refresh=True)` sampling, zero-g session, enable bookkeeping, `on_sample`/`max_samples` | an `Arm`-compatible object |
+| `playback.py` | Tick-indexed resampling, `joint_follow` streaming, approach and final hold, progress/structured errors, move timeouts and residual tolerance | an `Arm`-compatible object |
 | `cli.py` | `record` / `play` / `info` / `mount` commands, lazy SDK import | trajectory, mounting, recording, playback |
 
 The `Arm`-compatible object is duck-typed (see `tests/_fakes.py`), so the core
@@ -34,6 +34,8 @@ modules import no hardware SDK and the tests run without a robot.
 2. **Play**: JSON Lines → `Trajectory.sample_at(t)` (linear interpolation) →
    `Arm.joint_follow(q, dq·speed, kp, kd)` at `rate_hz` → firmware servo loop.
    The firmware computes gravity/limit feed-forward and slews the reference.
+   Embedders can inject cached state (`get_state`), receive `PlaybackProgress`
+   callbacks, and rely on `PlaybackError` carrying `stage`/sample position.
 
 The playback sample phase is driven by the tick index, not by wall-clock time,
 so scheduling jitter cannot drop the final trajectory sample; the wall clock
@@ -59,6 +61,12 @@ only paces the ticks.
 - The SDK is imported lazily by the CLI; `record` only needs `zero_g` /
   `get_state`, while `play` checks for `joint_follow` and reports the version
   requirement.
+- Approach and hold moves set `arm.move_timeout` from the travel distance under
+  the SDK motion lock and tolerate a small steady-state residual after a
+  timeout; a failed stream or fault never sends the hold move.
+- The library is embedded by applications such as litearm-studio: playback and
+  recording progress, structured errors and recording callbacks are part of the
+  public API, not the CLI.
 - Mounting is a base-frame gravity vector stored in RAM (never flash) and
   persisted as a small XDG config (`LITEARM_TOOL_TRAJECTORY_CONFIG` overrides
   the path); the built-in default is upright, CLI flags override it per run,

@@ -94,6 +94,17 @@ finally:
     arm.close()
 ```
 
+### 嵌入用法
+
+`play()` 与 `record()` 也面向被其它应用调用：
+
+- `record(..., on_sample=cb, max_samples=N)` 对每个采集到的 `Sample` 回调一次，达到 `max_samples` 时正常结束并返回已采数据。
+- `play(..., get_state=cached_state, on_progress=cb, approach_tolerance_rad=..., hold_tolerance_rad=...)`：
+  - `on_progress` 收到 `PlaybackProgress(phase, sample_index, sample_total, elapsed_ms, duration_ms)`，覆盖接近、流式（首拍、每 10 帧、末拍）与保持阶段；回调抛出的异常只记日志、不中断回放。
+  - `get_state` 允许调用方提供缓存状态（不额外读串口）；提供时保持目标取实测位置，接近/保持超时后只要机械臂已使能、无故障且残差不超过容差就继续。
+  - 接近与保持按行程设置 `arm.move_timeout`（最慢轴 1.75 rad/s），调用后恢复原值。
+  - 失败抛 `PlaybackError`，带 `stage`（`precondition` / `approach` / `stream` / `hold`）、`sample_index`、`sample_total`、`elapsed_ms` 与 `cause`；SDK 的 `TransportError` 原样上抛。流式失败或故障后不发保持指令。
+
 ## 安全提示
 
 - `record` 进入零重力模式前会按需使能机械臂。`--disable-after` 仅当是本工具使能时才会在结束后失能。

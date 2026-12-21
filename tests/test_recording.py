@@ -159,6 +159,52 @@ def test_record_rejects_invalid_gravity_before_touching_arm() -> None:
     assert arm.gravity_calls == []
 
 
+def test_record_invokes_on_sample_for_each_sample() -> None:
+    clock = FakeClock()
+    arm = FakeArm(clock, n=2)
+    seen = []
+
+    trajectory = record(arm, rate_hz=100.0, duration=0.03, zero_g=False,
+                        on_sample=seen.append, clock=clock, sleep=clock.sleep)
+
+    assert len(seen) == len(trajectory.samples) == 3
+    assert [s.t for s in seen] == pytest.approx([0.0, 0.01, 0.02])
+
+
+def test_record_stops_at_max_samples() -> None:
+    clock = FakeClock()
+    arm = FakeArm(clock, n=2)
+
+    trajectory = record(arm, rate_hz=100.0, zero_g=False, max_samples=2,
+                        clock=clock, sleep=clock.sleep)
+
+    assert len(trajectory.samples) == 2
+
+
+def test_record_sample_callback_error_does_not_abort() -> None:
+    clock = FakeClock()
+    arm = FakeArm(clock, n=2)
+
+    def boom(_sample):
+        raise RuntimeError("callback failed")
+
+    trajectory = record(arm, rate_hz=100.0, duration=0.03, zero_g=False,
+                        on_sample=boom, clock=clock, sleep=clock.sleep)
+    assert len(trajectory.samples) == 3
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5, "2"])
+def test_record_rejects_invalid_max_samples_before_touching_arm(bad) -> None:
+    clock = FakeClock()
+    arm = FakeArm(clock, n=2)
+
+    with pytest.raises(ValueError):
+        record(arm, rate_hz=100.0, max_samples=bad,
+               clock=clock, sleep=clock.sleep)
+
+    assert arm.get_state_calls == 0
+
+
 def test_record_zero_g_failure_still_disables_when_requested() -> None:
     clock = FakeClock()
     arm = FakeArm(clock, n=2, enabled=False)

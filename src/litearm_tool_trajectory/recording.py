@@ -59,6 +59,16 @@ def _build_trajectory(
     )
 
 
+def _emit_sample(on_sample: Callable[[Sample], None] | None,
+                 sample: Sample) -> None:
+    if on_sample is None:
+        return
+    try:
+        on_sample(sample)
+    except Exception:  # noqa: BLE001 - a sample callback must not abort recording
+        log.warning("recording sample callback raised", exc_info=True)
+
+
 def record(
     arm,
     rate_hz: float = 100.0,
@@ -71,6 +81,8 @@ def record(
     sleep: Callable[[float], None] = time.sleep,
     disable_after: bool = False,
     gravity: Sequence[float] | None = None,
+    on_sample: Callable[[Sample], None] | None = None,
+    max_samples: int | None = None,
 ) -> Trajectory:
     """Record joint states until ``duration`` elapses or Ctrl+C is pressed.
 
@@ -86,6 +98,9 @@ def record(
         disable_after: Disable the arm afterwards if this call enabled it.
         gravity: Optional base-frame gravity vector for the mounting; written
             to the firmware (RAM only) before recording starts.
+        on_sample: Optional callback invoked with each captured sample.
+        max_samples: Optional cap on captured samples; recording stops cleanly
+            once it is reached and returns what was captured.
 
     Returns:
         The recorded trajectory (``source="zero_g"`` or ``"stream"``).
@@ -104,6 +119,10 @@ def record(
             raise ValueError("duration must be a positive number")
     if not (math.isfinite(frame_timeout) and frame_timeout > 0.0):
         raise ValueError("frame_timeout must be a positive number")
+    if max_samples is not None:
+        if (isinstance(max_samples, bool) or not isinstance(max_samples, int)
+                or max_samples < 1):
+            raise ValueError("max_samples must be a positive integer")
     if gravity is not None:
         gravity = validate_gravity(gravity)
 
@@ -167,8 +186,13 @@ def record(
                             deadline = pace(deadline)
                             continue
                         last_stamp = stamp
-                        samples.append(Sample(
-                            t=max(0.0, stamp - first_stamp), q=q, dq=dq))
+                        sample = Sample(
+                            t=max(0.0, stamp - first_stamp), q=q, dq=dq)
+                        samples.append(sample)
+                        _emit_sample(on_sample, sample)
+                        if (max_samples is not None
+                                and len(samples) >= max_samples):
+                            break
                         deadline = pace(deadline)
                 except KeyboardInterrupt:
                     pass

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from contextlib import contextmanager
 
 
@@ -65,6 +66,9 @@ class FakeArm:
         self.q_start = q_start
         self.q_step = q_step
         self.firmware = firmware
+        #: Mirrors the SDK's motion lock and move timeout.
+        self._motion_serial = threading.RLock()
+        self.move_timeout = 15.0
 
         self.enable_calls = 0
         self.disable_calls = 0
@@ -75,6 +79,11 @@ class FakeArm:
         self.joint_follow_calls: list[tuple[list, list, list, list]] = []
         self.movej_sync_calls: list[tuple[list, float]] = []
         self.movej_calls: list[tuple[list, float]] = []
+        self.sync_timeout_seen: list[float] = []
+        self.hold_timeout_seen: list[float] = []
+        self.sync_hook = None
+        self.hold_hook = None
+        self.follow_hook = None
         self.close_calls = 0
         self.interrupt_at: int | None = None
         self.fail_after: int | None = None
@@ -133,15 +142,23 @@ class FakeArm:
     def joint_follow(self, q, dq, kp, kd) -> None:
         self.joint_follow_calls.append(
             (list(q), list(dq), list(kp), list(kd)))
+        if self.follow_hook is not None:
+            self.follow_hook(self, len(self.joint_follow_calls), q, dq)
         if self.joint_follow_error is not None:
             raise self.joint_follow_error
 
     def movej_sync(self, q, speed: float = 1.0) -> None:
+        self.sync_timeout_seen.append(self.move_timeout)
+        if self.sync_hook is not None:
+            self.sync_hook(self, q, speed)
         if self.movej_error is not None:
             raise self.movej_error
         self.movej_sync_calls.append((list(q), float(speed)))
 
     def movej(self, q, speed: float = 1.0) -> None:
+        self.hold_timeout_seen.append(self.move_timeout)
+        if self.hold_hook is not None:
+            self.hold_hook(self, q, speed)
         self.movej_calls.append((list(q), float(speed)))
 
     def set_gravity_vector(self, g) -> None:

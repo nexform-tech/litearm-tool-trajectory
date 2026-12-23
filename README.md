@@ -6,7 +6,7 @@ litearm-tool-trajectory records LiteArm joint trajectories and plays them back t
 
 ## Status
 
-Recording, storage, and playback are implemented. The CLI (`record`, `play`, `info`) and the Python API share one JSON Lines trajectory format.
+Recording, storage, playback, optional gripper events, and the end-of-playback settle window are implemented. The CLI (`record`, `play`, `info`) and the Python API share one JSON Lines trajectory format.
 
 ## Requirements
 
@@ -45,7 +45,29 @@ The arm is enabled if needed and enters zero-gravity hand-guiding; drag it and p
 litearm-tool-trajectory play teach.jsonl --port /dev/ttyACM0 --speed 0.5
 ```
 
-The player moves to the first sample with `movej_sync`, then streams the trajectory to `Arm.joint_follow` at 100 Hz (rates below the 10 Hz command watchdog are rejected), and finishes with a `movej` hold at the last target. `--no-approach`, `--no-hold`, `--kp`, `--kd` (scalar or one value per joint), `--loops` and `--disable-after` adjust the behavior.
+The player moves to the first sample with `movej_sync`, then streams the trajectory to `Arm.joint_follow` at 100 Hz (rates below the 10 Hz command watchdog are rejected). After a clean pass it keeps streaming the last reference with zero velocity for `--settle` seconds (default 0.2, `0` disables), so the firmware reference and joint velocity converge before switching gains, and then finishes with a `movej_sync` (`movej` fallback) hold at the last target. `--no-approach`, `--no-hold`, `--kp`, `--kd` (scalar or one value per joint), `--loops`, `--settle` and `--disable-after` adjust the behavior. No final hold is sent after a fault or a failed gripper event.
+
+#### Gripper events (Python API)
+
+A trajectory can carry discrete force-controlled gripper actions attached to sample indices. `record()` still returns arm samples only; attach the events captured by the host with `Trajectory.with_events()` (or the constructor):
+
+```python
+from litearm_tool_trajectory import GripperEvent, Trajectory, play
+
+trajectory = Trajectory.load("teach.jsonl").with_events([
+    GripperEvent(120, "grasp", force_n=15.0),
+    GripperEvent(480, "release"),
+])
+play(arm, trajectory, gripper=my_gripper)
+```
+
+During playback the arm holds the current interpolated pose with zero velocity while each action runs; events fire once per playback pass. The adapter is duck-typed, so this package still imports no gripper SDK:
+
+- `grasp(force_n)` / `release()` block until the command is acknowledged **and** a fresh telemetry/state confirmation is observed, and raise on failure. `force_n` is 0..40 N; `0` is a plain close.
+- `stop()` aborts an in-flight action; the playback engine calls it on stop or timeout.
+- `check_ready()` (optional) returns `None`/`True` when ready, `False` or `(False, reason)` when disconnected, disabled, e-stopped, faulted or not calibrated, or raises.
+
+`gripper_timeout_s` (default 60 s) bounds each action. A missing or unready adapter refuses the trajectory before the arm moves. A failed action aborts playback and raises `PlaybackError` with structured `stage`, `event_index`/`event_total`, `action`, `force_n`, `sample_index`/`sample_total` and `cause` fields. The CLI has no gripper adapter, so it refuses event-carrying trajectories.
 
 ### Mounting orientation
 
@@ -97,21 +119,26 @@ finally:
 ## Safety notes
 
 - `record` enables the arm when needed to enter zero-gravity mode. `--disable-after` disables it again only if this tool enabled it.
-- Playback must keep resending `joint_follow`; stopping without a hold drops the firmware into fail-soft after 0.1 s. By default the player attempts a final `movej` hold, including on Ctrl+C (`--no-hold` disables it, and no hold is possible if playback fails before the first command).
+- Playback must keep resending `joint_follow`; stopping without a hold drops the firmware into fail-soft after 0.1 s. By default the player attempts a final hold move, including on Ctrl+C (`--no-hold` disables it, and no hold is possible if playback fails before the first command). No hold is attempted after a fault or a failed gripper action.
+- The settle window is only sent after a clean pass with `hold=True`; it is skipped when playback is interrupted. During a gripper event the arm keeps receiving zero-velocity hold frames at the streaming rate, so the firmware never times out of joint-follow.
 - The firmware clamps `joint_follow` targets to the soft limits and slews them with its own joint-follow speed table; `dq` is a velocity reference, not a rate limit.
 - Set the mounting vector to match the physical installation. A wrong gravity vector makes `joint_follow` compensation push the arm the wrong way; the value stays in RAM until power-off or another tool changes it.
 - Check the workspace before playback: the approach to the first sample and the final hold are real motions.
 
 ## Trajectory format
 
-JSON Lines: one metadata object followed by one object per sample.
+JSON Lines: one metadata object, one object per sample, then optional gripper-event objects.
 
 ```json
-{"type": "meta", "format": "litearm-tool-trajectory", "version": 1, "n_joints": 7, "rate_hz": 100.0, "source": "zero_g", "created": "...", "firmware": "Litearm..."}
+{"type": "meta", "format": "litearm-tool-trajectory", "version": 2, "n_joints": 7, "rate_hz": 100.0, "source": "zero_g", "created": "...", "firmware": "Litearm..."}
 {"type": "sample", "t": 0.0, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "dq": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
+{"type": "event", "sampleIndex": 120, "action": "grasp", "forceN": 15.0}
+{"type": "event", "sampleIndex": 480, "action": "release"}
 ```
 
-Times are seconds relative to the first sample; `q` is radians and `dq` radians per second.
+Times are seconds relative to the first sample; `q` is radians and `dq` radians per second. `sampleIndex` is a 0-based index into the samples. `grasp` requires `forceN` within 0..40 N (0 = plain close); `release` must omit it. Events are stable-sorted by sample index and capped at 1000.
+
+Version 1 files contain samples only. Trajectories with events are written as version 2; trajectories without events keep writing version 1, so existing files are unchanged and old readers reject event files cleanly. If samples are trimmed, edited or resampled, rebuild the events and revalidate them with `validate_events()` — the format stores indices, not times.
 
 ## Documentation
 

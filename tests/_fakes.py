@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from contextlib import contextmanager
 
 
@@ -17,6 +19,8 @@ class FakeClock:
     def sleep(self, seconds: float) -> None:
         if seconds > 0.0:
             self.now += seconds
+        # Yield so worker threads (e.g. gripper actions) can make progress.
+        time.sleep(0)
 
     def advance(self, seconds: float) -> None:
         self.now += max(0.0, seconds)
@@ -75,6 +79,7 @@ class FakeArm:
         self.joint_follow_calls: list[tuple[list, list, list, list]] = []
         self.movej_sync_calls: list[tuple[list, float]] = []
         self.movej_calls: list[tuple[list, float]] = []
+        self.call_log: list[tuple] = []
         self.close_calls = 0
         self.interrupt_at: int | None = None
         self.fail_after: int | None = None
@@ -91,6 +96,12 @@ class FakeArm:
     def enable(self, attempts: int = 12) -> None:
         self.enable_calls += 1
         self.enabled = True
+
+    def fault(self, detail: str = "FAULT") -> None:
+        """Make both fresh and cached state reports faulted."""
+        self.faulted = True
+        self._last.faulted = True
+        self._last.fault_detail = detail
 
     def disable(self) -> None:
         self.disable_calls += 1
@@ -133,6 +144,7 @@ class FakeArm:
     def joint_follow(self, q, dq, kp, kd) -> None:
         self.joint_follow_calls.append(
             (list(q), list(dq), list(kp), list(kd)))
+        self.call_log.append(("joint_follow", list(q), list(dq)))
         if self.joint_follow_error is not None:
             raise self.joint_follow_error
 
@@ -140,9 +152,11 @@ class FakeArm:
         if self.movej_error is not None:
             raise self.movej_error
         self.movej_sync_calls.append((list(q), float(speed)))
+        self.call_log.append(("movej_sync", list(q), float(speed)))
 
     def movej(self, q, speed: float = 1.0) -> None:
         self.movej_calls.append((list(q), float(speed)))
+        self.call_log.append(("movej", list(q), float(speed)))
 
     def set_gravity_vector(self, g) -> None:
         if self.gravity_error is not None:
@@ -151,3 +165,59 @@ class FakeArm:
 
     def close(self) -> None:
         self.close_calls += 1
+
+
+class FakeGripper:
+    """Duck-typed gripper adapter double for event playback tests.
+
+    ``calls`` records ``(action, force_n, follow_count)`` where ``follow_count``
+    is the arm's joint-follow call count when the action started. Set
+    ``blocking`` to keep the action in flight until ``stop()`` is called, which
+    models a slow gripper and exercises timeout/stop handling.
+    """
+
+    def __init__(self, arm=None):
+        self.arm = arm
+        self.calls: list[tuple[str, float | None, int | None]] = []
+        self.stop_calls = 0
+        self.check_ready_calls = 0
+        self.ready = True
+        self.ready_error: Exception | None = None
+        self.grasp_error: Exception | None = None
+        self.release_error: Exception | None = None
+        self.blocking = False
+        self.on_call = None
+        self.stopped = threading.Event()
+
+    def check_ready(self):
+        self.check_ready_calls += 1
+        if self.ready_error is not None:
+            raise self.ready_error
+        return self.ready
+
+    def _record(self, action: str, force_n: float | None) -> None:
+        follows = (
+            len(self.arm.joint_follow_calls) if self.arm is not None else None)
+        self.calls.append((action, force_n, follows))
+        if self.on_call is not None:
+            self.on_call()
+
+    def _wait_if_blocking(self) -> None:
+        if self.blocking:
+            self.stopped.wait(timeout=10.0)
+
+    def grasp(self, force_n) -> None:
+        self._record("grasp", force_n)
+        self._wait_if_blocking()
+        if self.grasp_error is not None:
+            raise self.grasp_error
+
+    def release(self) -> None:
+        self._record("release", None)
+        self._wait_if_blocking()
+        if self.release_error is not None:
+            raise self.release_error
+
+    def stop(self) -> None:
+        self.stop_calls += 1
+        self.stopped.set()

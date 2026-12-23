@@ -3,14 +3,23 @@ import argparse
 import pytest
 
 import litearm_tool_trajectory.cli as cli_mod
-from litearm_tool_trajectory.cli import _build_parser, _stream_rate, main
+from litearm_tool_trajectory.cli import (
+    _build_parser,
+    _non_negative_float,
+    _stream_rate,
+    main,
+)
 from litearm_tool_trajectory.mounting import (
     load_config_gravity,
     save_config_gravity,
 )
-from litearm_tool_trajectory.playback import _expand_gains
+from litearm_tool_trajectory.playback import PlaybackStats, _expand_gains
 from litearm_tool_trajectory.recording import RecordingError
-from litearm_tool_trajectory.trajectory import Sample, Trajectory
+from litearm_tool_trajectory.trajectory import (
+    GripperEvent,
+    Sample,
+    Trajectory,
+)
 
 
 def write_trajectory(tmp_path) -> str:
@@ -75,6 +84,63 @@ def test_play_stream_rate_enforces_watchdog() -> None:
         _stream_rate("5")
     assert _stream_rate("10") == 10.0
     assert _stream_rate("100") == 100.0
+
+
+def test_play_settle_argument_accepts_zero_and_rejects_negative() -> None:
+    parser = _build_parser()
+
+    assert parser.parse_args(["play", "t.jsonl"]).settle == 0.2
+    assert parser.parse_args(["play", "t.jsonl", "--settle", "0"]).settle == 0.0
+    assert parser.parse_args(["play", "t.jsonl", "--settle", "0.5"]).settle == 0.5
+    for bad in ("-0.1", "nan", "inf"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            _non_negative_float(bad)
+
+
+def test_play_passes_settle_to_the_engine(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv(
+        "LITEARM_TOOL_TRAJECTORY_CONFIG", str(tmp_path / "missing.json"))
+    path = write_trajectory(tmp_path)
+    captured: dict = {}
+
+    class DummyArm:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    arm = DummyArm()
+    monkeypatch.setattr(cli_mod, "_open_arm", lambda *a, **k: arm)
+
+    def fake_play(*args, **kwargs):
+        captured.update(kwargs)
+        return PlaybackStats(frames=3, late_ticks=0, elapsed_s=0.0)
+
+    monkeypatch.setattr(cli_mod, "play", fake_play)
+
+    assert main(["play", path, "--settle", "0.7"]) == 0
+
+    assert captured["settle_s"] == 0.7
+    assert arm.closed is True
+
+
+def test_info_reports_event_count(tmp_path, capsys) -> None:
+    trajectory = Trajectory(
+        samples=[
+            Sample(0.0, (0.0, 0.0), (0.0, 0.0)),
+            Sample(0.1, (1.0, 1.0), (0.0, 0.0)),
+        ],
+        n_joints=2,
+        events=[GripperEvent(0, "grasp", 5.0),
+                GripperEvent(1, "release")],
+    )
+    path = tmp_path / "events.jsonl"
+    trajectory.save(path)
+
+    assert main(["info", str(path)]) == 0
+
+    assert "events: 2" in capsys.readouterr().out
 
 
 def test_mount_arguments_parse_and_are_mutually_exclusive() -> None:

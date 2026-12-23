@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -18,7 +19,12 @@ from .mounting import (
     parse_gravity,
     save_config_gravity,
 )
-from .playback import MIN_STREAM_RATE_HZ, PlaybackError, play
+from .playback import (
+    DEFAULT_SETTLE_S,
+    MIN_STREAM_RATE_HZ,
+    PlaybackError,
+    play,
+)
 from .recording import RecordingError, record
 from .trajectory import Trajectory, TrajectoryFormatError
 
@@ -56,6 +62,16 @@ def _positive_float(text: str) -> float:
         raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
     if not value > 0.0:
         raise argparse.ArgumentTypeError("must be positive")
+    return value
+
+
+def _non_negative_float(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if not (math.isfinite(value) and value >= 0.0):
+        raise argparse.ArgumentTypeError("must be zero or positive")
     return value
 
 
@@ -129,6 +145,8 @@ def _print_trajectory(trajectory: Trajectory) -> None:
         print(f"  created: {trajectory.created}")
     if trajectory.firmware:
         print(f"  firmware: {trajectory.firmware}")
+    if trajectory.events:
+        print(f"  events: {len(trajectory.events)}")
 
 
 def _cmd_record(args: argparse.Namespace) -> int:
@@ -198,6 +216,7 @@ def _cmd_play(args: argparse.Namespace) -> int:
             loops=args.loops,
             hold=not args.no_hold,
             hold_speed=args.hold_speed,
+            settle_s=args.settle,
             disable_after=args.disable_after,
             gravity=gravity,
         )
@@ -295,6 +314,11 @@ def _build_parser() -> argparse.ArgumentParser:
     ply.add_argument("--hold-speed", type=float, default=0.3,
                      help="speed argument (0..1) for the final hold move "
                           "(default: 0.3)")
+    ply.add_argument("--settle", type=_non_negative_float,
+                     default=DEFAULT_SETTLE_S,
+                     help="seconds to keep streaming the last reference before "
+                          f"the hold move (default: {DEFAULT_SETTLE_S:g}; "
+                          "0 disables)")
     ply.add_argument("--disable-after", action="store_true",
                      help="disable the arm afterwards if this tool enabled it")
     _add_mount_args(ply)

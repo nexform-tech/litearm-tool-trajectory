@@ -8,7 +8,15 @@ from .mounting import (
 )
 from .playback import PlaybackError, PlaybackStats, play
 from .recording import RecordingError, record
-from .trajectory import Sample, Trajectory, TrajectoryFormatError
+from .trajectory import (
+    MAX_GRASP_FORCE_N,
+    MAX_GRIPPER_EVENTS,
+    GripperEvent,
+    Sample,
+    Trajectory,
+    TrajectoryFormatError,
+    validate_events,
+)
 
 __version__ = "0.1.0"
 
@@ -17,6 +25,10 @@ __all__ = [
     "Sample",
     "Trajectory",
     "TrajectoryFormatError",
+    "GripperEvent",
+    "MAX_GRASP_FORCE_N",
+    "MAX_GRIPPER_EVENTS",
+    "validate_events",
     "RecordingError",
     "record",
     "PlaybackError",

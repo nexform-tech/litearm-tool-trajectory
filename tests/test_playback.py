@@ -27,12 +27,13 @@ def test_play_streams_joint_follow_at_100hz_and_holds() -> None:
     trajectory = make_trajectory()
 
     stats = play(
-        arm, trajectory, rate_hz=100.0, approach=False,
+        arm, trajectory, rate_hz=100.0, approach=False, settle_s=0.0,
         clock=clock, sleep=clock.sleep)
 
     assert stats.interrupted is False
     assert stats.late_ticks == 0
     assert stats.frames == 3
+    assert stats.settle_frames == 0
     assert arm.enable_calls == 1
     assert len(arm.joint_follow_calls) == 3
 
@@ -228,3 +229,130 @@ def test_play_interrupt_during_first_tick_still_holds() -> None:
     assert stats.interrupted is True
     assert stats.frames == 0
     assert arm.movej_sync_calls == [([0.0, 0.0], 0.3)]
+
+
+def test_play_settles_at_last_target_before_hold() -> None:
+    clock = FakeClock()
+    arm = FakeArm(clock, n=2, enabled=True)
+
+    stats = play(arm, make_trajectory(), rate_hz=100.0, approach=False,
+                 clock=clock, sleep=clock.sleep)
+
+    assert stats.interrupted is False
+    assert stats.frames == 3
+    assert stats.late_ticks == 0
+    assert stats.settle_frames == 20
+    assert len(arm.joint_follow_calls) == 23
+
+    for q, dq, kp, kd in arm.joint_follow_calls[3:]:
+        assert q == pytest.approx([2.0, 2.0])
+        assert dq == pytest.approx([0.0, 0.0])
+        assert kp == pytest.approx([30.0, 30.0])
+        assert kd == pytest.approx([1.0, 1.0])
+
+    assert arm.joint_follow_calls[-1] == arm.joint_follow_calls[3]
+    assert arm.movej_sync_calls == [([2.0, 2.0], 0.3)]
+
+    # Every settle frame precedes the hold move.
+    assert arm.call_log[-1] == ("movej_sync", [2.0, 2.0], 0.3)
+    settle_log = arm.call_log[-21:-1]
+    assert len(settle_log) == 20
+    assert all(entry[0] == "joint_follow" for entry in settle_log)
+
+
+def test_play_settle_zero_disables() -> None:
+    clock = FakeClock()
+    arm = FakeArm(clock, n=2, enabled=True)
+
+    stats = play(arm, make_trajectory(), rate_hz=100.0, approach=False,
+                 settle_s=0.0, clock=clock, sleep=clock.sleep)
+
+    assert stats.settle_frames == 0
+    assert len(arm.joint_follow_calls) == 3
+    assert arm.movej_sync_calls == [([2.0, 2.0], 0.3)]
+
+
+def test_play_settle_requires_hold() -> None:
+    clock = FakeClock()
+    arm = FakeArm(clock, n=2, enabled=True)
+
+    stats = play(arm, make_trajectory(), rate_hz=100.0, approach=False,
+                 hold=False, clock=clock, sleep=clock.sleep)
+
+    assert stats.settle_frames == 0
+    assert len(arm.joint_follow_calls) == 3
+    assert arm.movej_sync_calls == []
+
+
+def test_play_settle_is_skipped_when_interrupted() -> None:
+    clock = FakeClock()
+    arm = FakeArm(clock, n=2, enabled=True)
+    stop = threading.Event()
+
+    def interrupt_after_second_frame(q, dq, kp, kd):
+        FakeArm.joint_follow(arm, q, dq, kp, kd)
+        if len(arm.joint_follow_calls) == 2:
+            stop.set()
+
+    arm.joint_follow = interrupt_after_second_frame
+
+    stats = play(arm, make_trajectory(), rate_hz=100.0, approach=False,
+                 stop_event=stop, clock=clock, sleep=clock.sleep)
+
+    assert stats.interrupted is True
+    assert stats.frames == 2
+    assert stats.settle_frames == 0
+    assert len(arm.joint_follow_calls) == 2
+    assert arm.movej_sync_calls == [([1.0, 1.0], 0.3)]
+
+
+def test_play_stop_during_settle_exits_promptly_and_holds() -> None:
+    clock = FakeClock()
+    arm = FakeArm(clock, n=2, enabled=True)
+    stop = threading.Event()
+
+    def stop_after_five_settle_frames(q, dq, kp, kd):
+        FakeArm.joint_follow(arm, q, dq, kp, kd)
+        if len(arm.joint_follow_calls) == 8:
+            stop.set()
+
+    arm.joint_follow = stop_after_five_settle_frames
+
+    stats = play(arm, make_trajectory(), rate_hz=100.0, approach=False,
+                 stop_event=stop, clock=clock, sleep=clock.sleep)
+
+    assert stats.interrupted is True
+    assert stats.frames == 3
+    assert stats.settle_frames == 5
+    assert len(arm.joint_follow_calls) == 8
+    assert arm.movej_sync_calls == [([2.0, 2.0], 0.3)]
+
+
+def test_play_settle_fault_check_aborts_without_hold() -> None:
+    clock = FakeClock()
+    arm = FakeArm(clock, n=2, enabled=True)
+
+    def fault_after_five_settle_frames(q, dq, kp, kd):
+        FakeArm.joint_follow(arm, q, dq, kp, kd)
+        if len(arm.joint_follow_calls) == 8:
+            arm.fault()
+
+    arm.joint_follow = fault_after_five_settle_frames
+
+    with pytest.raises(PlaybackError, match="faulted") as info:
+        play(arm, make_trajectory(), rate_hz=100.0, approach=False,
+             clock=clock, sleep=clock.sleep, fault_check_every=5)
+
+    assert info.value.stage == "settle"
+    assert arm.movej_sync_calls == []
+
+
+def test_play_rejects_negative_settle() -> None:
+    clock = FakeClock()
+    arm = FakeArm(clock, n=2, enabled=True)
+
+    with pytest.raises(ValueError, match="settle_s"):
+        play(arm, make_trajectory(), settle_s=-0.1,
+             clock=clock, sleep=clock.sleep)
+
+    assert arm.get_state_calls == 0

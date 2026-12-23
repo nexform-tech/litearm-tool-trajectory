@@ -1,7 +1,8 @@
 """Trajectory data model, JSONL persistence, and time-based resampling.
 
-A trajectory file is JSON Lines: one metadata object followed by one object per
-sample. Times are seconds relative to the first sample of the recording.
+A trajectory file is JSON Lines: one metadata object, one object per sample,
+and optional gripper-event objects. Times are seconds relative to the first
+sample of the recording.
 """
 
 from __future__ import annotations
@@ -10,12 +11,21 @@ import json
 import math
 import os
 from bisect import bisect_right
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
 
 FORMAT_NAME = "litearm-tool-trajectory"
-FORMAT_VERSION = 1
+#: Version 1 files hold joint samples only. Version 2 adds optional gripper
+#: event records; event-free trajectories keep writing version 1.
+EVENTS_FORMAT_VERSION = 2
+FORMAT_VERSION = EVENTS_FORMAT_VERSION
+LEGACY_FORMAT_VERSION = 1
+
+GRIPPER_ACTIONS = ("grasp", "release")
+MAX_GRIPPER_EVENTS = 1000
+MAX_GRASP_FORCE_N = 40.0
 
 
 class TrajectoryFormatError(ValueError):
@@ -42,13 +52,137 @@ class Sample:
         object.__setattr__(self, "dq", tuple(float(v) for v in self.dq))
 
 
+@dataclass(frozen=True)
+class GripperEvent:
+    """A discrete gripper action attached to one trajectory sample.
+
+    Attributes:
+        sample_index: 0-based index into ``Trajectory.samples``.
+        action: ``"grasp"`` (force-limited close) or ``"release"`` (open).
+        force_n: Grasp force in newtons, 0..40 N; 0 is a plain close. Release
+            events have no force (``None``).
+    """
+
+    sample_index: int
+    action: str
+    force_n: float | None = None
+
+
+def _event_values(event, index: int) -> tuple:
+    """Normalize a GripperEvent or mapping into raw field values."""
+    if isinstance(event, GripperEvent):
+        return event.sample_index, event.action, event.force_n
+    if isinstance(event, Mapping):
+        if "sample_index" in event and "sampleIndex" in event:
+            raise TrajectoryFormatError(
+                f"event {index} has both sample_index and sampleIndex")
+        if "force_n" in event and "forceN" in event:
+            raise TrajectoryFormatError(
+                f"event {index} has both force_n and forceN")
+        return (
+            event.get("sample_index", event.get("sampleIndex")),
+            event.get("action"),
+            event.get("force_n", event.get("forceN")),
+        )
+    raise TrajectoryFormatError(
+        f"event {index} must be a GripperEvent or a mapping")
+
+
+def validate_events(
+    events: Sequence[GripperEvent | Mapping],
+    n_samples: int,
+) -> tuple[GripperEvent, ...]:
+    """Validate and normalize gripper events against ``n_samples``.
+
+    Accepts ``GripperEvent`` objects or mappings using either snake_case
+    (``sample_index``/``force_n``) or JSON-style (``sampleIndex``/``forceN``)
+    keys. Events are sorted stably by sample index. A grasp needs a finite
+    force in 0..40 N; a release must not carry a force. Repeating the same
+    action at the same sample index is rejected.
+
+    Raises:
+        TrajectoryFormatError: If any event is malformed.
+    """
+    if isinstance(events, (str, bytes)) or events is None:
+        raise TrajectoryFormatError("events must be a sequence")
+    try:
+        events = tuple(events)
+    except TypeError as exc:
+        raise TrajectoryFormatError("events must be a sequence") from exc
+    if len(events) > MAX_GRIPPER_EVENTS:
+        raise TrajectoryFormatError(
+            f"too many gripper events ({len(events)} > {MAX_GRIPPER_EVENTS})")
+    try:
+        n_samples = int(n_samples)
+    except (TypeError, ValueError) as exc:
+        raise TrajectoryFormatError(
+            f"n_samples must be an integer (got {n_samples!r})") from exc
+
+    normalized: list[GripperEvent] = []
+    seen: set[tuple[int, str]] = set()
+    for i, raw in enumerate(events):
+        sample_index, action, force_n = _event_values(raw, i)
+        if isinstance(sample_index, bool):
+            raise TrajectoryFormatError(
+                f"event {i}: sample_index must be an integer "
+                f"(got {sample_index!r})")
+        if isinstance(sample_index, float):
+            if not (math.isfinite(sample_index) and sample_index.is_integer()):
+                raise TrajectoryFormatError(
+                    f"event {i}: sample_index must be an integer "
+                    f"(got {sample_index!r})")
+            sample_index = int(sample_index)
+        if not isinstance(sample_index, int):
+            raise TrajectoryFormatError(
+                f"event {i}: sample_index must be an integer "
+                f"(got {sample_index!r})")
+        if not 0 <= sample_index < n_samples:
+            raise TrajectoryFormatError(
+                f"event {i}: sample_index {sample_index} is outside "
+                f"0..{n_samples - 1}")
+        if action not in GRIPPER_ACTIONS:
+            raise TrajectoryFormatError(
+                f"event {i}: action must be 'grasp' or 'release' "
+                f"(got {action!r})")
+
+        force: float | None = None
+        if action == "grasp":
+            if force_n is None:
+                raise TrajectoryFormatError(
+                    f"event {i}: grasp needs a force_n")
+            if isinstance(force_n, bool) or not isinstance(force_n, (int, float)):
+                raise TrajectoryFormatError(
+                    f"event {i}: force_n must be a number (got {force_n!r})")
+            force = float(force_n)
+            if not (math.isfinite(force)
+                    and 0.0 <= force <= MAX_GRASP_FORCE_N):
+                raise TrajectoryFormatError(
+                    f"event {i}: force_n must be within "
+                    f"0..{MAX_GRASP_FORCE_N:g} N (got {force_n!r})")
+        elif force_n is not None:
+            raise TrajectoryFormatError(
+                f"event {i}: release does not take a force_n")
+
+        key = (sample_index, action)
+        if key in seen:
+            raise TrajectoryFormatError(
+                f"event {i}: duplicate {action!r} at sample index "
+                f"{sample_index}")
+        seen.add(key)
+        normalized.append(GripperEvent(sample_index, action, force))
+
+    normalized.sort(key=lambda e: e.sample_index)
+    return tuple(normalized)
+
+
 @dataclass
 class Trajectory:
     """An ordered, strictly time-increasing list of joint-state samples.
 
-    The constructor validates the samples, so a ``Trajectory`` instance is
-    always safe to play back: joint counts match, values are finite, and times
-    are strictly increasing.
+    The constructor validates the samples and optional gripper events, so a
+    ``Trajectory`` instance is always safe to play back: joint counts match,
+    values are finite, times are strictly increasing, and events reference
+    valid sample indices.
     """
 
     samples: Sequence[Sample]
@@ -57,7 +191,8 @@ class Trajectory:
     rate_hz: float | None = None
     created: str | None = None
     firmware: str | None = None
-    version: int = FORMAT_VERSION
+    version: int | None = None
+    events: Sequence[GripperEvent | Mapping] = ()
     _times: tuple[float, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -75,17 +210,6 @@ class Trajectory:
                 f"n_joints must be a positive integer "
                 f"(got {self.n_joints!r})")
         self.n_joints = n_joints
-        try:
-            version = int(self.version)
-        except (TypeError, ValueError) as exc:
-            raise TrajectoryFormatError(
-                f"version must be an integer (got {self.version!r})") from exc
-        if (isinstance(self.version, bool) or version != self.version
-                or not 1 <= version <= FORMAT_VERSION):
-            raise TrajectoryFormatError(
-                f"unsupported format version {self.version!r} "
-                f"(supported: 1..{FORMAT_VERSION})")
-        self.version = version
         if self.rate_hz is not None:
             try:
                 rate = float(self.rate_hz)
@@ -114,6 +238,47 @@ class Trajectory:
                     f"sample times must be strictly increasing (sample {i})")
             prev = smp.t
         self._times = tuple(s.t for s in self.samples)
+        self.events = validate_events(self.events, len(self.samples))
+
+        required_version = (
+            EVENTS_FORMAT_VERSION if self.events else LEGACY_FORMAT_VERSION)
+        if self.version is None:
+            version = required_version
+        else:
+            try:
+                version = int(self.version)
+            except (TypeError, ValueError) as exc:
+                raise TrajectoryFormatError(
+                    f"version must be an integer (got {self.version!r})") from exc
+            if (isinstance(self.version, bool) or version != self.version
+                    or not 1 <= version <= FORMAT_VERSION):
+                raise TrajectoryFormatError(
+                    f"unsupported format version {self.version!r} "
+                    f"(supported: 1..{FORMAT_VERSION})")
+            if version < required_version:
+                raise TrajectoryFormatError(
+                    f"gripper events require format version "
+                    f"{EVENTS_FORMAT_VERSION}")
+        self.version = version
+
+    def with_events(
+        self, events: Sequence[GripperEvent | Mapping]
+    ) -> "Trajectory":
+        """Return a copy carrying ``events``, validated against these samples.
+
+        The format version is chosen automatically (version 2 when events are
+        present). Recording only returns joint samples; hosts attach events
+        captured alongside a recording through this method.
+        """
+        return Trajectory(
+            samples=self.samples,
+            n_joints=self.n_joints,
+            source=self.source,
+            rate_hz=self.rate_hz,
+            created=self.created,
+            firmware=self.firmware,
+            events=events,
+        )
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -181,6 +346,15 @@ class Trajectory:
                         "dq": list(s.dq),
                     }
                     f.write(json.dumps(row, allow_nan=False) + "\n")
+                for event in self.events:
+                    row = {
+                        "type": "event",
+                        "sampleIndex": event.sample_index,
+                        "action": event.action,
+                    }
+                    if event.force_n is not None:
+                        row["forceN"] = event.force_n
+                    f.write(json.dumps(row, allow_nan=False) + "\n")
             os.replace(tmp, path)
         except BaseException:
             try:
@@ -195,6 +369,7 @@ class Trajectory:
         path = Path(path)
         meta: dict | None = None
         samples: list[Sample] = []
+        events: list[GripperEvent] = []
         with open(path, "r", encoding="utf-8") as f:
             for lineno, line in enumerate(f, 1):
                 line = line.strip()
@@ -216,6 +391,8 @@ class Trajectory:
                     meta = row
                 elif kind == "sample":
                     samples.append(cls._parse_sample(row, path, lineno))
+                elif kind == "event":
+                    events.append(cls._parse_event(row, path, lineno))
                 else:
                     raise TrajectoryFormatError(
                         f"{path}:{lineno}: unknown record type {kind!r}")
@@ -225,7 +402,7 @@ class Trajectory:
         if fmt is not None and fmt != FORMAT_NAME:
             raise TrajectoryFormatError(
                 f"{path}: unsupported format {fmt!r} (expected {FORMAT_NAME!r})")
-        raw_version = meta.get("version", FORMAT_VERSION)
+        raw_version = meta.get("version", LEGACY_FORMAT_VERSION)
         if (isinstance(raw_version, bool)
                 or not isinstance(raw_version, (int, float))
                 or int(raw_version) != raw_version):
@@ -236,6 +413,10 @@ class Trajectory:
             raise TrajectoryFormatError(
                 f"{path}: unsupported format version {version} "
                 f"(supported: 1..{FORMAT_VERSION})")
+        if events and version < EVENTS_FORMAT_VERSION:
+            raise TrajectoryFormatError(
+                f"{path}: event records require format version "
+                f"{EVENTS_FORMAT_VERSION} (file version is {version})")
         try:
             n_joints = int(meta["n_joints"])
         except (KeyError, TypeError, ValueError) as exc:
@@ -253,6 +434,10 @@ class Trajectory:
                     f"{path}: invalid rate_hz {raw_rate!r}")
         else:
             rate = None
+        try:
+            events = validate_events(events, len(samples))
+        except TrajectoryFormatError as exc:
+            raise TrajectoryFormatError(f"{path}: {exc}") from exc
         return cls(
             samples=samples,
             n_joints=n_joints,
@@ -261,6 +446,7 @@ class Trajectory:
             created=meta.get("created"),
             firmware=meta.get("firmware"),
             version=version,
+            events=events,
         )
 
     @staticmethod
@@ -291,3 +477,36 @@ class Trajectory:
         else:
             dq = Trajectory._numbers(raw_dq, where, "dq")
         return Sample(t=float(t), q=q, dq=dq)
+
+    @staticmethod
+    def _parse_event(row: dict, path: Path, lineno: int) -> GripperEvent:
+        where = f"{path}:{lineno}"
+        if "sampleIndex" in row and "sample_index" in row:
+            raise TrajectoryFormatError(
+                f"{where}: event has both sampleIndex and sample_index")
+        if "forceN" in row and "force_n" in row:
+            raise TrajectoryFormatError(
+                f"{where}: event has both forceN and force_n")
+        raw_index = row.get("sampleIndex", row.get("sample_index"))
+        if isinstance(raw_index, bool) or not isinstance(
+                raw_index, (int, float)):
+            raise TrajectoryFormatError(
+                f"{where}: event needs an integer sampleIndex")
+        if isinstance(raw_index, float):
+            if not (math.isfinite(raw_index) and raw_index.is_integer()):
+                raise TrajectoryFormatError(
+                    f"{where}: event sampleIndex must be an integer")
+            raw_index = int(raw_index)
+        action = row.get("action")
+        if action not in GRIPPER_ACTIONS:
+            raise TrajectoryFormatError(
+                f"{where}: event action must be 'grasp' or 'release'")
+        raw_force = row.get("forceN", row.get("force_n"))
+        force: float | None = None
+        if raw_force is not None:
+            if isinstance(raw_force, bool) or not isinstance(
+                    raw_force, (int, float)):
+                raise TrajectoryFormatError(
+                    f"{where}: event forceN must be a number")
+            force = float(raw_force)
+        return GripperEvent(int(raw_index), action, force)

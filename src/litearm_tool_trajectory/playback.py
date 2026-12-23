@@ -8,8 +8,14 @@ watchdog), so the default playback rate is 100 Hz.
 
 Gripper events attached to samples pause the arm path: the interpolated pose is
 streamed with zero velocity while an injected duck-typed gripper adapter runs
-the recorded grasp/release action. After normal streaming a short settle window
-keeps the last reference alive before the final hold move.
+the recorded grasp/release action. A continuous gripper channel is streamed on
+the same trajectory clock (``follow()``) through every playback phase.
+
+After normal streaming either a short settle window keeps the last reference
+alive before the final hold move (``hold_mode="move"``), or the engine keeps
+streaming zero-velocity joint-follow frames for a configurable duration
+(``hold_mode="follow"``) so the hand-off to a firmware move cannot excite the
+endpoint ringing reported in issue #7.
 """
 
 from __future__ import annotations
@@ -18,6 +24,7 @@ import logging
 import math
 import threading
 import time
+from bisect import bisect_right
 from dataclasses import dataclass
 from typing import Callable, Sequence
 
@@ -30,6 +37,9 @@ DEFAULT_KP = 30.0
 DEFAULT_KD = 1.0
 DEFAULT_SETTLE_S = 0.2
 DEFAULT_GRIPPER_TIMEOUT_S = 60.0
+DEFAULT_HOLD_MODE = "move"
+HOLD_MODES = ("move", "follow")
+DEFAULT_HOLD_S = 1.0
 
 #: The firmware leaves the joint-follow session when it is not resent for
 #: 0.1 s (fail-soft). Refuse rates that cannot keep it alive.
@@ -42,15 +52,22 @@ MIN_STREAM_RATE_HZ = 10.0
 #: hold pose and enforce the timeout.
 GRIPPER_METHODS = ("grasp", "release", "stop")
 
+#: A continuous gripper channel needs these methods: ``follow(opening_mm,
+#: rate_mm_s=...)`` commands the interpolated opening (non-blocking) and
+#: ``stop`` aborts the stream on stop/fault. ``check_ready`` is optional.
+CONTINUOUS_GRIPPER_METHODS = ("follow", "stop")
+
 
 class PlaybackError(RuntimeError):
-    """Raised when playback cannot start, the arm faults, or an event fails.
+    """Raised when playback cannot start, the arm faults, or the gripper fails.
 
     Optional structured fields locate the failure for host diagnostics.
     ``stage`` is one of ``"precondition"``, ``"approach"``, ``"stream"``,
     ``"event"``, ``"settle"`` or ``"hold"``; event failures also carry the
     1-based ``event_index``, ``event_total``, ``action``, ``force_n``, the
-    attached ``sample_index`` and ``sample_total``.
+    attached ``sample_index`` and ``sample_total``. Continuous ``follow()``
+    failures carry the phase in ``stage`` and the adapter exception in
+    ``cause``.
     """
 
     def __init__(
@@ -85,9 +102,13 @@ class _StopPlayback(Exception):
 class PlaybackStats:
     """Outcome of one :func:`play` call.
 
-    ``frames`` counts trajectory frames and ``settle_frames`` the extra
-    joint-follow frames sent in the end-of-playback settle window. Hold frames
-    streamed while a gripper event runs are not counted in either field.
+    ``frames`` counts trajectory frames, ``settle_frames`` the extra
+    joint-follow frames sent in the end-of-playback settle window, and
+    ``hold_frames`` the zero-velocity frames of a ``hold_mode="follow"``
+    hold. Hold frames streamed while a gripper event runs are not counted in
+    any of those fields. ``gripper_frames`` counts continuous ``follow()``
+    commands sent to the gripper adapter (approach, stream, event pauses,
+    settle and hold).
     """
 
     frames: int
@@ -95,6 +116,8 @@ class PlaybackStats:
     elapsed_s: float
     interrupted: bool = False
     settle_frames: int = 0
+    hold_frames: int = 0
+    gripper_frames: int = 0
 
 
 def _expand_gains(value: float | Sequence[float], n: int, name: str) -> list[float]:
@@ -164,17 +187,37 @@ def _event_error(
     )
 
 
-def _check_gripper(gripper, event_count: int, sample_total: int) -> None:
-    """Refuse an event-carrying trajectory before the arm moves."""
+def _check_gripper(
+    gripper,
+    event_count: int,
+    sample_total: int,
+    *,
+    needs_follow: bool = False,
+) -> None:
+    """Refuse a gripper-carrying trajectory before the arm moves."""
     if gripper is None:
+        if event_count and needs_follow:
+            message = ("trajectory has gripper events and a continuous "
+                       "gripper channel but no gripper adapter was supplied")
+        elif needs_follow:
+            message = ("trajectory has a continuous gripper channel but no "
+                       "gripper adapter was supplied")
+        else:
+            message = ("trajectory has gripper events but no gripper adapter "
+                       "was supplied")
         raise PlaybackError(
-            "trajectory has gripper events but no gripper adapter was supplied",
+            message,
             stage="precondition",
             event_total=event_count,
             sample_total=sample_total,
         )
+    required = []
+    if event_count:
+        required.extend(GRIPPER_METHODS)
+    if needs_follow:
+        required.extend(CONTINUOUS_GRIPPER_METHODS)
     missing = [
-        name for name in GRIPPER_METHODS
+        name for name in dict.fromkeys(required)
         if not callable(getattr(gripper, name, None))
     ]
     if missing:
@@ -219,6 +262,179 @@ def _check_gripper(gripper, event_count: int, sample_total: int) -> None:
             )
 
 
+def _gripper_rates(trajectory: Trajectory, speed: float) -> tuple[float, ...]:
+    """Absolute opening rate (mm/s) of each channel segment at ``speed``."""
+    samples = trajectory.gripper_samples
+    return tuple(
+        abs((b.opening_mm - a.opening_mm) / (b.t - a.t)) * speed
+        for a, b in zip(samples, samples[1:])
+    )
+
+
+def _gripper_rate_at(
+    times: Sequence[float], rates: Sequence[float], t: float
+) -> float:
+    """Rate hint for the segment containing ``t``; 0 for a single sample."""
+    if not rates:
+        return 0.0
+    i = min(max(bisect_right(times, t) - 1, 0), len(rates) - 1)
+    return rates[i]
+
+
+def _follow_gripper(
+    gripper,
+    opening_mm: float,
+    rate_mm_s: float,
+    *,
+    stage: str,
+    sample_total: int,
+) -> None:
+    """Send one continuous gripper target, wrapped as a structured error."""
+    try:
+        gripper.follow(float(opening_mm), rate_mm_s=float(rate_mm_s))
+    except Exception as exc:  # noqa: BLE001 - reported as a playback failure
+        raise PlaybackError(
+            f"gripper follow failed: {exc}",
+            stage=stage,
+            sample_total=sample_total,
+            cause=exc,
+        ) from exc
+
+
+def _stop_gripper_stream(gripper) -> None:
+    """Best-effort stop of the continuous gripper stream.
+
+    Adapters should make ``stop()`` idempotent: it may also be called after an
+    event action already stopped the gripper.
+    """
+    try:
+        gripper.stop()
+    except Exception as exc:  # noqa: BLE001 - best effort on abort
+        log.warning("could not stop the gripper stream: %s", exc)
+
+
+def _approach_with_gripper(
+    arm,
+    q: Sequence[float],
+    speed: float,
+    *,
+    gripper,
+    opening_mm: float,
+    period: float,
+    sample_total: int,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> int:
+    """Move to the first sample while streaming the gripper's first opening.
+
+    ``movej_sync`` is blocking, so it runs in a worker thread while this
+    function keeps the continuous gripper channel alive at the stream rate
+    (the channel's first target). Returns the number of ``follow()`` frames
+    sent. An approach failure is re-raised after the move finishes, so the arm
+    is never left moving after the error surfaces.
+    """
+    _follow_gripper(
+        gripper, opening_mm, 0.0, stage="approach", sample_total=sample_total)
+    frames = 1
+    outcome: dict[str, BaseException] = {}
+    done = threading.Event()
+
+    def worker() -> None:
+        try:
+            _move_to(arm, q, speed)
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the caller
+            outcome["error"] = exc
+        finally:
+            done.set()
+
+    thread = threading.Thread(
+        target=worker, daemon=True, name="litearm-approach")
+    thread.start()
+    try:
+        deadline = clock()
+        while not done.is_set():
+            deadline += period
+            now = clock()
+            delay = deadline - now
+            if delay > 0.0:
+                sleep(delay)
+            else:
+                deadline = now
+            if done.is_set():
+                break
+            _follow_gripper(
+                gripper, opening_mm, 0.0,
+                stage="approach", sample_total=sample_total)
+            frames += 1
+    except BaseException:
+        thread.join()
+        raise
+    thread.join()
+    error = outcome.get("error")
+    if error is not None:
+        raise error
+    return frames
+
+
+@dataclass
+class _HoldCounts:
+    """Mutable counters so a stopped hold still reports what was sent."""
+
+    frames: int = 0
+    late_ticks: int = 0
+    gripper_frames: int = 0
+
+
+def _hold_stream(
+    arm,
+    q: Sequence[float],
+    kp_vals: Sequence[float],
+    kd_vals: Sequence[float],
+    *,
+    period: float,
+    ticks: int | None,
+    stage: str,
+    sample_total: int,
+    check_every: int,
+    stop_event,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+    gripper=None,
+    follow_opening: float | None = None,
+    counts: _HoldCounts | None = None,
+) -> None:
+    """Stream zero-velocity joint-follow frames, optionally holding the gripper.
+
+    ``ticks=None`` holds until ``stop_event`` is set or Ctrl+C. Raises
+    ``_StopPlayback``/``KeyboardInterrupt``; ``counts`` keeps the frames that
+    were sent before the interruption.
+    """
+    if counts is None:
+        counts = _HoldCounts()
+    zeros = [0.0] * len(q)
+    deadline = clock()
+    while ticks is None or counts.frames < ticks:
+        if _stop_requested(stop_event):
+            raise _StopPlayback
+        arm.joint_follow(list(q), zeros, kp_vals, kd_vals)
+        counts.frames += 1
+        if gripper is not None and follow_opening is not None:
+            _follow_gripper(
+                gripper, follow_opening, 0.0,
+                stage=stage, sample_total=sample_total)
+            counts.gripper_frames += 1
+        if check_every and counts.frames % check_every == 0:
+            _raise_if_faulted(arm, stage=stage, sample_total=sample_total)
+        deadline += period
+        now = clock()
+        delay = deadline - now
+        if delay > 0.0:
+            sleep(delay)
+        else:
+            counts.late_ticks += 1
+            deadline = now
+
+
 def _events_by_tick(
     trajectory: Trajectory,
     *,
@@ -255,11 +471,18 @@ def _run_gripper_event(
     stop_event,
     clock: Callable[[], float],
     sleep: Callable[[float], None],
-) -> None:
-    """Hold ``q`` while the adapter executes one event."""
+    follow_opening: float | None = None,
+) -> int:
+    """Hold ``q`` while the adapter executes one event.
+
+    When ``follow_opening`` is given, the continuous gripper channel keeps
+    streaming that opening (zero rate) on every arm hold frame. Returns the
+    number of gripper ``follow()`` frames sent.
+    """
     zeros = [0.0] * len(q)
     outcome: dict[str, BaseException] = {}
     done = threading.Event()
+    follow_frames = 0
 
     def worker() -> None:
         try:
@@ -306,6 +529,7 @@ def _run_gripper_event(
         )
 
     def hold_frame() -> None:
+        nonlocal follow_frames
         try:
             arm.joint_follow(list(q), zeros, kp_vals, kd_vals)
         except Exception as exc:  # noqa: BLE001 - structured event failure
@@ -318,6 +542,20 @@ def _run_gripper_event(
                          f"{event.action}: {exc}"),
                 cause=exc,
             ) from exc
+        if follow_opening is not None:
+            try:
+                gripper.follow(follow_opening, rate_mm_s=0.0)
+            except Exception as exc:  # noqa: BLE001 - structured event failure
+                raise _event_error(
+                    event,
+                    event_index=event_index,
+                    event_total=event_total,
+                    sample_total=sample_total,
+                    message=(f"gripper follow failed during gripper "
+                             f"{event.action}: {exc}"),
+                    cause=exc,
+                ) from exc
+            follow_frames += 1
 
     start = clock()
     deadline = start
@@ -376,6 +614,7 @@ def _run_gripper_event(
     except BaseException:
         stop_job()
         raise
+    return follow_frames
 
 
 def play(
@@ -392,6 +631,8 @@ def play(
     hold: bool = True,
     hold_speed: float = 0.3,
     settle_s: float = DEFAULT_SETTLE_S,
+    hold_mode: str = DEFAULT_HOLD_MODE,
+    hold_s: float | None = DEFAULT_HOLD_S,
     gripper=None,
     gripper_timeout_s: float = DEFAULT_GRIPPER_TIMEOUT_S,
     stop_event=None,
@@ -417,13 +658,27 @@ def play(
         hold: Command a final ``movej`` to the last target so the arm holds.
             No hold is sent after a fault or failed gripper event.
         hold_speed: ``speed`` argument (0..1) for the final hold move.
-        settle_s: After a clean pass, keep streaming the last reference with
-            zero velocity for this many seconds before the hold move, so the
-            firmware reference and joint velocity converge before switching out
-            of joint-follow. ``0`` disables the settle window.
-        gripper: Optional duck-typed gripper adapter for trajectory events.
-            It must provide blocking ``grasp(force_n)``, ``release()`` and
-            ``stop()`` methods, and may provide ``check_ready()``.
+        settle_s: In ``hold_mode="move"``, after a clean pass keep streaming
+            the last reference with zero velocity for this many seconds before
+            the hold move, so the firmware reference and joint velocity
+            converge before switching out of joint-follow. ``0`` disables the
+            settle window. Ignored in ``hold_mode="follow"``, where the hold
+            itself uses the joint-follow loop.
+        hold_mode: End-of-playback strategy. ``"move"`` (default) settles and
+            then issues a final ``movej_sync``/``movej`` hold; ``"follow"``
+            keeps streaming zero-velocity ``joint_follow`` frames at the last
+            reference for ``hold_s`` seconds and does not command a hold move,
+            avoiding the firmware movej endpoint ringing (issue #7). In
+            ``"follow"`` mode an interruption during streaming still gets the
+            safety hold move; an interruption during the follow hold does not.
+        hold_s: Duration of the ``hold_mode="follow"`` hold in seconds. ``None``
+            holds until ``stop_event`` is set or Ctrl+C (a background
+            keepalive the caller drives). Must be >= 0; ``0`` skips the hold.
+        gripper: Optional duck-typed gripper adapter. Event-carrying
+            trajectories need blocking ``grasp(force_n)``, ``release()`` and
+            ``stop()``; a continuous gripper channel needs
+            ``follow(opening_mm, rate_mm_s=...)`` and ``stop()``. Both may
+            provide ``check_ready()``. One adapter serves both features.
         gripper_timeout_s: Per-event timeout while waiting for the adapter.
         stop_event: Optional ``threading.Event``; setting it stops playback.
         clock: Monotonic clock, injectable for tests.
@@ -460,6 +715,14 @@ def play(
         raise ValueError("hold_speed must be within 0..1")
     if not (math.isfinite(settle_s) and settle_s >= 0.0):
         raise ValueError("settle_s must be a non-negative number")
+    if hold_mode not in HOLD_MODES:
+        raise ValueError(
+            f"hold_mode must be one of {', '.join(HOLD_MODES)} "
+            f"(got {hold_mode!r})")
+    if hold_s is not None:
+        hold_s = float(hold_s)
+        if not (math.isfinite(hold_s) and hold_s >= 0.0):
+            raise ValueError("hold_s must be a non-negative number or None")
     if not (math.isfinite(gripper_timeout_s) and gripper_timeout_s > 0.0):
         raise ValueError("gripper_timeout_s must be a positive number")
     if gravity is not None:
@@ -483,8 +746,11 @@ def play(
 
     n_samples = len(trajectory.samples)
     events = tuple(trajectory.events)
-    if events:
-        _check_gripper(gripper, len(events), n_samples)
+    gripper_samples = tuple(trajectory.gripper_samples)
+    needs_follow = bool(gripper_samples)
+    if events or needs_follow:
+        _check_gripper(
+            gripper, len(events), n_samples, needs_follow=needs_follow)
 
     period = 1.0 / rate_hz
     t_first = trajectory.samples[0].t
@@ -495,20 +761,30 @@ def play(
     n_ticks = int(math.ceil(duration / speed * rate_hz - 1e-9)) + 1
     settle_ticks = (
         int(math.ceil(settle_s * rate_hz - 1e-9)) if settle_s > 0.0 else 0)
+    hold_ticks = (
+        None if hold_s is None
+        else int(math.ceil(hold_s * rate_hz - 1e-9)))
     check_every = int(fault_check_every)
     events_by_tick = (
         _events_by_tick(
             trajectory, period=period, speed=speed, n_ticks=n_ticks)
         if events else {})
+    gripper_times = tuple(s.t for s in gripper_samples)
+    gripper_rates = (
+        _gripper_rates(trajectory, speed) if needs_follow else ())
 
     enabled_by_us = False
     frames = 0
     settle_frames = 0
+    hold_frames = 0
+    gripper_frames = 0
     late_ticks = 0
     sent_frames = 0
     last_target: tuple[float, ...] | None = None
+    last_gripper_opening: float | None = None
     interrupted = False
     stream_start: float | None = None
+    stream_completed = False
     failed = False
 
     try:
@@ -529,10 +805,25 @@ def play(
             interrupted = True
         else:
             if approach:
-                _move_to(arm, trajectory.samples[0].q, approach_speed)
+                if needs_follow:
+                    # Keep the continuous channel alive while the blocking
+                    # approach move runs.
+                    gripper_frames += _approach_with_gripper(
+                        arm,
+                        trajectory.samples[0].q,
+                        approach_speed,
+                        gripper=gripper,
+                        opening_mm=(
+                            trajectory.gripper_sample_at(t_first).opening_mm),
+                        period=period,
+                        sample_total=n_samples,
+                        clock=clock,
+                        sleep=sleep,
+                    )
+                else:
+                    _move_to(arm, trajectory.samples[0].q, approach_speed)
             stream_start = clock()
 
-            stream_completed = False
             try:
                 for _ in range(loops):
                     deadline = clock()
@@ -546,10 +837,16 @@ def play(
                                 tick * period * speed, duration)
                         sample = trajectory.sample_at(traj_t)
                         last_target = sample.q
+                        follow_rate = 0.0
+                        if needs_follow:
+                            last_gripper_opening = (
+                                trajectory.gripper_sample_at(traj_t).opening_mm)
+                            follow_rate = _gripper_rate_at(
+                                gripper_times, gripper_rates, traj_t)
                         tick_events = events_by_tick.get(tick)
                         if tick_events:
                             for event_index, event in tick_events:
-                                _run_gripper_event(
+                                gripper_frames += _run_gripper_event(
                                     arm,
                                     gripper,
                                     event,
@@ -565,6 +862,9 @@ def play(
                                     stop_event=stop_event,
                                     clock=clock,
                                     sleep=sleep,
+                                    follow_opening=(
+                                        last_gripper_opening
+                                        if needs_follow else None),
                                 )
                             # The event pause must not become tick debt.
                             deadline = clock()
@@ -576,6 +876,15 @@ def play(
                         )
                         frames += 1
                         sent_frames += 1
+                        if needs_follow:
+                            _follow_gripper(
+                                gripper,
+                                last_gripper_opening,
+                                follow_rate,
+                                stage="stream",
+                                sample_total=n_samples,
+                            )
+                            gripper_frames += 1
                         if check_every and sent_frames % check_every == 0:
                             _raise_if_faulted(
                                 arm, stage="stream", sample_total=n_samples)
@@ -590,41 +899,83 @@ def play(
                 stream_completed = True
             except (_StopPlayback, KeyboardInterrupt):
                 interrupted = True
+                if needs_follow:
+                    _stop_gripper_stream(gripper)
 
-            if (stream_completed and hold and settle_ticks
-                    and last_target is not None):
-                zeros = [0.0] * n_joints
-                deadline = clock()
-                try:
-                    for _ in range(settle_ticks):
-                        if _stop_requested(stop_event):
-                            raise _StopPlayback
-                        arm.joint_follow(
-                            list(last_target), zeros, kp_vals, kd_vals)
-                        settle_frames += 1
-                        if check_every and settle_frames % check_every == 0:
-                            _raise_if_faulted(
-                                arm, stage="settle", sample_total=n_samples)
-                        deadline += period
-                        now = clock()
-                        delay = deadline - now
-                        if delay > 0.0:
-                            sleep(delay)
-                        else:
-                            late_ticks += 1
-                            deadline = now
-                except (_StopPlayback, KeyboardInterrupt):
-                    interrupted = True
+            if stream_completed and hold and last_target is not None:
+                if hold_mode == "follow":
+                    # Keep the servo loop alive instead of switching to a
+                    # firmware move, which rings under gravity (issue #7).
+                    counts = _HoldCounts()
+                    try:
+                        _hold_stream(
+                            arm,
+                            last_target,
+                            kp_vals,
+                            kd_vals,
+                            period=period,
+                            ticks=hold_ticks,
+                            stage="hold",
+                            sample_total=n_samples,
+                            check_every=check_every,
+                            stop_event=stop_event,
+                            clock=clock,
+                            sleep=sleep,
+                            gripper=gripper if needs_follow else None,
+                            follow_opening=last_gripper_opening,
+                            counts=counts,
+                        )
+                    except (_StopPlayback, KeyboardInterrupt):
+                        interrupted = True
+                        if needs_follow:
+                            _stop_gripper_stream(gripper)
+                    hold_frames += counts.frames
+                    late_ticks += counts.late_ticks
+                    gripper_frames += counts.gripper_frames
+                elif settle_ticks:
+                    counts = _HoldCounts()
+                    try:
+                        _hold_stream(
+                            arm,
+                            last_target,
+                            kp_vals,
+                            kd_vals,
+                            period=period,
+                            ticks=settle_ticks,
+                            stage="settle",
+                            sample_total=n_samples,
+                            check_every=check_every,
+                            stop_event=stop_event,
+                            clock=clock,
+                            sleep=sleep,
+                            gripper=gripper if needs_follow else None,
+                            follow_opening=last_gripper_opening,
+                            counts=counts,
+                        )
+                    except (_StopPlayback, KeyboardInterrupt):
+                        interrupted = True
+                        if needs_follow:
+                            _stop_gripper_stream(gripper)
+                    settle_frames += counts.frames
+                    late_ticks += counts.late_ticks
+                    gripper_frames += counts.gripper_frames
     except BaseException:
         failed = True
+        if needs_follow:
+            _stop_gripper_stream(gripper)
         raise
     finally:
         elapsed = clock() - stream_start if stream_start is not None else 0.0
         if hold and last_target is not None and not failed:
-            try:
-                _move_to(arm, last_target, hold_speed)
-            except Exception as exc:  # noqa: BLE001 - best effort on teardown
-                log.warning("could not command a final hold move: %s", exc)
+            if hold_mode == "follow" and stream_completed:
+                # The joint-follow hold already handed off; a movej here
+                # would reintroduce the endpoint ringing.
+                pass
+            else:
+                try:
+                    _move_to(arm, last_target, hold_speed)
+                except Exception as exc:  # noqa: BLE001 - best effort
+                    log.warning("could not command a final hold move: %s", exc)
         if disable_after and enabled_by_us:
             try:
                 arm.disable()
@@ -637,4 +988,6 @@ def play(
         elapsed_s=elapsed,
         interrupted=interrupted,
         settle_frames=settle_frames,
+        hold_frames=hold_frames,
+        gripper_frames=gripper_frames,
     )

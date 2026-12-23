@@ -1,8 +1,9 @@
 """Trajectory data model, JSONL persistence, and time-based resampling.
 
-A trajectory file is JSON Lines: one metadata object, one object per sample,
-and optional gripper-event objects. Times are seconds relative to the first
-sample of the recording.
+A trajectory file is JSON Lines: one metadata object, one object per joint
+sample, and optional gripper records (discrete events and a continuous
+opening/force channel). Times are seconds relative to the first joint sample
+of the recording.
 """
 
 from __future__ import annotations
@@ -17,11 +18,14 @@ from pathlib import Path
 from typing import Sequence
 
 FORMAT_NAME = "litearm-tool-trajectory"
-#: Version 1 files hold joint samples only. Version 2 adds optional gripper
-#: event records; event-free trajectories keep writing version 1.
-EVENTS_FORMAT_VERSION = 2
-FORMAT_VERSION = EVENTS_FORMAT_VERSION
+#: Version 1 files hold joint samples only. Version 2 adds optional discrete
+#: gripper event records; version 3 adds an optional continuous gripper
+#: opening/force channel. Files are written with the lowest version that can
+#: represent their contents.
 LEGACY_FORMAT_VERSION = 1
+EVENTS_FORMAT_VERSION = 2
+GRIPPER_CHANNEL_FORMAT_VERSION = 3
+FORMAT_VERSION = GRIPPER_CHANNEL_FORMAT_VERSION
 
 GRIPPER_ACTIONS = ("grasp", "release")
 MAX_GRIPPER_EVENTS = 1000
@@ -50,6 +54,28 @@ class Sample:
         object.__setattr__(self, "t", float(self.t))
         object.__setattr__(self, "q", tuple(float(v) for v in self.q))
         object.__setattr__(self, "dq", tuple(float(v) for v in self.dq))
+
+
+@dataclass(frozen=True)
+class GripperSample:
+    """One sample of the continuous gripper channel.
+
+    Attributes:
+        t: Time in seconds, relative to the first joint sample.
+        opening_mm: Gripper opening in millimetres, >= 0.
+        force_n: Measured gripper force in newtons, >= 0, or ``None`` when the
+            capture did not record a force.
+    """
+
+    t: float
+    opening_mm: float
+    force_n: float | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "t", float(self.t))
+        object.__setattr__(self, "opening_mm", float(self.opening_mm))
+        if self.force_n is not None:
+            object.__setattr__(self, "force_n", float(self.force_n))
 
 
 @dataclass(frozen=True)
@@ -175,14 +201,104 @@ def validate_events(
     return tuple(normalized)
 
 
+def _gripper_values(sample, index: int) -> tuple:
+    """Normalize a GripperSample or mapping into raw field values."""
+    if isinstance(sample, GripperSample):
+        return sample.t, sample.opening_mm, sample.force_n
+    if isinstance(sample, Mapping):
+        if "opening_mm" in sample and "openingMm" in sample:
+            raise TrajectoryFormatError(
+                f"gripper sample {index} has both opening_mm and openingMm")
+        if "force_n" in sample and "forceN" in sample:
+            raise TrajectoryFormatError(
+                f"gripper sample {index} has both force_n and forceN")
+        return (
+            sample.get("t"),
+            sample.get("opening_mm", sample.get("openingMm")),
+            sample.get("force_n", sample.get("forceN")),
+        )
+    raise TrajectoryFormatError(
+        f"gripper sample {index} must be a GripperSample or a mapping")
+
+
+def _finite_number(value, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TrajectoryFormatError(
+            f"{label} must be a number (got {value!r})")
+    number = float(value)
+    if not math.isfinite(number):
+        raise TrajectoryFormatError(
+            f"{label} must be finite (got {value!r})")
+    return number
+
+
+def validate_gripper_samples(
+    samples: Sequence[GripperSample | Mapping],
+    t_first: float,
+    t_last: float,
+) -> tuple[GripperSample, ...]:
+    """Validate and normalize the continuous gripper channel.
+
+    Accepts ``GripperSample`` objects or mappings using either snake_case
+    (``opening_mm``/``force_n``) or JSON-style (``openingMm``/``forceN``) keys.
+    Times must be finite, strictly increasing and inside the joint-sample
+    range ``t_first..t_last``; opening and force must be finite and >= 0.
+    Unlike events, out-of-order samples are rejected instead of sorted so a
+    drifting host clock cannot silently reorder the captured curve.
+
+    Raises:
+        TrajectoryFormatError: If any sample is malformed.
+    """
+    if isinstance(samples, (str, bytes)) or samples is None:
+        raise TrajectoryFormatError("gripper samples must be a sequence")
+    try:
+        samples = tuple(samples)
+    except TypeError as exc:
+        raise TrajectoryFormatError(
+            "gripper samples must be a sequence") from exc
+    t_first = float(t_first)
+    t_last = float(t_last)
+
+    normalized: list[GripperSample] = []
+    prev = -math.inf
+    for i, raw in enumerate(samples):
+        t, opening, force_n = _gripper_values(raw, i)
+        t = _finite_number(t, f"gripper sample {i}: t")
+        opening = _finite_number(
+            opening, f"gripper sample {i}: opening_mm")
+        if opening < 0.0:
+            raise TrajectoryFormatError(
+                f"gripper sample {i}: opening_mm must be >= 0 "
+                f"(got {opening!r})")
+        force: float | None = None
+        if force_n is not None:
+            force = _finite_number(force_n, f"gripper sample {i}: force_n")
+            if force < 0.0:
+                raise TrajectoryFormatError(
+                    f"gripper sample {i}: force_n must be >= 0 "
+                    f"(got {force!r})")
+        if not t_first <= t <= t_last:
+            raise TrajectoryFormatError(
+                f"gripper sample {i}: t {t!r} is outside the trajectory "
+                f"duration {t_first!r}..{t_last!r}")
+        if t <= prev:
+            raise TrajectoryFormatError(
+                f"gripper sample times must be strictly increasing "
+                f"(sample {i})")
+        prev = t
+        normalized.append(GripperSample(t, opening, force))
+    return tuple(normalized)
+
+
 @dataclass
 class Trajectory:
     """An ordered, strictly time-increasing list of joint-state samples.
 
-    The constructor validates the samples and optional gripper events, so a
-    ``Trajectory`` instance is always safe to play back: joint counts match,
-    values are finite, times are strictly increasing, and events reference
-    valid sample indices.
+    The constructor validates the samples, optional gripper events and the
+    optional continuous gripper channel, so a ``Trajectory`` instance is
+    always safe to play back: joint counts match, values are finite, times are
+    strictly increasing, events reference valid sample indices, and gripper
+    samples lie on the same clock as the joint samples.
     """
 
     samples: Sequence[Sample]
@@ -193,7 +309,10 @@ class Trajectory:
     firmware: str | None = None
     version: int | None = None
     events: Sequence[GripperEvent | Mapping] = ()
+    gripper_samples: Sequence[GripperSample | Mapping] = ()
     _times: tuple[float, ...] = field(init=False, repr=False, compare=False)
+    _gripper_times: tuple[float, ...] = field(
+        init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.samples = tuple(self.samples)
@@ -239,9 +358,16 @@ class Trajectory:
             prev = smp.t
         self._times = tuple(s.t for s in self.samples)
         self.events = validate_events(self.events, len(self.samples))
+        self.gripper_samples = validate_gripper_samples(
+            self.gripper_samples, self._times[0], self._times[-1])
+        self._gripper_times = tuple(s.t for s in self.gripper_samples)
 
-        required_version = (
-            EVENTS_FORMAT_VERSION if self.events else LEGACY_FORMAT_VERSION)
+        if self.gripper_samples:
+            required_version = GRIPPER_CHANNEL_FORMAT_VERSION
+        elif self.events:
+            required_version = EVENTS_FORMAT_VERSION
+        else:
+            required_version = LEGACY_FORMAT_VERSION
         if self.version is None:
             version = required_version
         else:
@@ -256,6 +382,10 @@ class Trajectory:
                     f"unsupported format version {self.version!r} "
                     f"(supported: 1..{FORMAT_VERSION})")
             if version < required_version:
+                if self.gripper_samples:
+                    raise TrajectoryFormatError(
+                        f"gripper samples require format version "
+                        f"{GRIPPER_CHANNEL_FORMAT_VERSION}")
                 raise TrajectoryFormatError(
                     f"gripper events require format version "
                     f"{EVENTS_FORMAT_VERSION}")
@@ -267,8 +397,9 @@ class Trajectory:
         """Return a copy carrying ``events``, validated against these samples.
 
         The format version is chosen automatically (version 2 when events are
-        present). Recording only returns joint samples; hosts attach events
-        captured alongside a recording through this method.
+        present, version 3 when a gripper channel is also attached). Recording
+        only returns joint samples; hosts attach events captured alongside a
+        recording through this method.
         """
         return Trajectory(
             samples=self.samples,
@@ -278,6 +409,28 @@ class Trajectory:
             created=self.created,
             firmware=self.firmware,
             events=events,
+            gripper_samples=self.gripper_samples,
+        )
+
+    def with_gripper_samples(
+        self, samples: Sequence[GripperSample | Mapping]
+    ) -> "Trajectory":
+        """Return a copy carrying a continuous gripper channel.
+
+        The samples share this trajectory's clock and must lie inside its
+        duration. The format version is chosen automatically (version 3).
+        ``record(on_sample=...)`` lets a host capture this channel on the same
+        timestamps.
+        """
+        return Trajectory(
+            samples=self.samples,
+            n_joints=self.n_joints,
+            source=self.source,
+            rate_hz=self.rate_hz,
+            created=self.created,
+            firmware=self.firmware,
+            events=self.events,
+            gripper_samples=samples,
         )
 
     def __len__(self) -> int:
@@ -320,6 +473,36 @@ class Trajectory:
             dq=tuple(x + (y - x) * alpha for x, y in zip(a.dq, b.dq)),
         )
 
+    def gripper_sample_at(self, t: float) -> GripperSample | None:
+        """Return the interpolated gripper sample at trajectory time ``t``.
+
+        Times outside the channel clamp to the first/last gripper sample. The
+        force is interpolated only when both endpoints carry one; otherwise it
+        is ``None``. Returns ``None`` when the trajectory has no gripper
+        channel.
+        """
+        if not self.gripper_samples:
+            return None
+        t = float(t)
+        first = self.gripper_samples[0]
+        last = self.gripper_samples[-1]
+        if t <= first.t:
+            return first
+        if t >= last.t:
+            return last
+        i = bisect_right(self._gripper_times, t) - 1
+        a = self.gripper_samples[i]
+        b = self.gripper_samples[i + 1]
+        span = b.t - a.t
+        if span <= 0.0:  # unreachable: times are strictly increasing
+            return b
+        alpha = (t - a.t) / span
+        opening = a.opening_mm + (b.opening_mm - a.opening_mm) * alpha
+        force: float | None = None
+        if a.force_n is not None and b.force_n is not None:
+            force = a.force_n + (b.force_n - a.force_n) * alpha
+        return GripperSample(t=t, opening_mm=opening, force_n=force)
+
     def save(self, path: str | Path) -> None:
         """Write the trajectory as JSON Lines (atomically via a temp file)."""
         path = Path(path)
@@ -355,6 +538,15 @@ class Trajectory:
                     if event.force_n is not None:
                         row["forceN"] = event.force_n
                     f.write(json.dumps(row, allow_nan=False) + "\n")
+                for sample in self.gripper_samples:
+                    row = {
+                        "type": "gripper",
+                        "t": sample.t,
+                        "openingMm": sample.opening_mm,
+                    }
+                    if sample.force_n is not None:
+                        row["forceN"] = sample.force_n
+                    f.write(json.dumps(row, allow_nan=False) + "\n")
             os.replace(tmp, path)
         except BaseException:
             try:
@@ -370,6 +562,7 @@ class Trajectory:
         meta: dict | None = None
         samples: list[Sample] = []
         events: list[GripperEvent] = []
+        gripper_samples: list[GripperSample] = []
         with open(path, "r", encoding="utf-8") as f:
             for lineno, line in enumerate(f, 1):
                 line = line.strip()
@@ -393,6 +586,9 @@ class Trajectory:
                     samples.append(cls._parse_sample(row, path, lineno))
                 elif kind == "event":
                     events.append(cls._parse_event(row, path, lineno))
+                elif kind == "gripper":
+                    gripper_samples.append(
+                        cls._parse_gripper_sample(row, path, lineno))
                 else:
                     raise TrajectoryFormatError(
                         f"{path}:{lineno}: unknown record type {kind!r}")
@@ -417,6 +613,11 @@ class Trajectory:
             raise TrajectoryFormatError(
                 f"{path}: event records require format version "
                 f"{EVENTS_FORMAT_VERSION} (file version is {version})")
+        if gripper_samples and version < GRIPPER_CHANNEL_FORMAT_VERSION:
+            raise TrajectoryFormatError(
+                f"{path}: gripper records require format version "
+                f"{GRIPPER_CHANNEL_FORMAT_VERSION} "
+                f"(file version is {version})")
         try:
             n_joints = int(meta["n_joints"])
         except (KeyError, TypeError, ValueError) as exc:
@@ -438,6 +639,17 @@ class Trajectory:
             events = validate_events(events, len(samples))
         except TrajectoryFormatError as exc:
             raise TrajectoryFormatError(f"{path}: {exc}") from exc
+        try:
+            if gripper_samples and not samples:
+                raise TrajectoryFormatError(
+                    "gripper records require joint samples")
+            gripper_samples = validate_gripper_samples(
+                gripper_samples,
+                samples[0].t if samples else 0.0,
+                samples[-1].t if samples else 0.0,
+            )
+        except TrajectoryFormatError as exc:
+            raise TrajectoryFormatError(f"{path}: {exc}") from exc
         return cls(
             samples=samples,
             n_joints=n_joints,
@@ -447,6 +659,7 @@ class Trajectory:
             firmware=meta.get("firmware"),
             version=version,
             events=events,
+            gripper_samples=gripper_samples,
         )
 
     @staticmethod
@@ -510,3 +723,31 @@ class Trajectory:
                     f"{where}: event forceN must be a number")
             force = float(raw_force)
         return GripperEvent(int(raw_index), action, force)
+
+    @staticmethod
+    def _parse_gripper_sample(
+            row: dict, path: Path, lineno: int) -> GripperSample:
+        where = f"{path}:{lineno}"
+        if "openingMm" in row and "opening_mm" in row:
+            raise TrajectoryFormatError(
+                f"{where}: gripper record has both openingMm and opening_mm")
+        if "forceN" in row and "force_n" in row:
+            raise TrajectoryFormatError(
+                f"{where}: gripper record has both forceN and force_n")
+        t = row.get("t")
+        if isinstance(t, bool) or not isinstance(t, (int, float)):
+            raise TrajectoryFormatError(
+                f"{where}: gripper record needs a numeric t")
+        opening = row.get("openingMm", row.get("opening_mm"))
+        if isinstance(opening, bool) or not isinstance(opening, (int, float)):
+            raise TrajectoryFormatError(
+                f"{where}: gripper record needs a numeric openingMm")
+        raw_force = row.get("forceN", row.get("force_n"))
+        force: float | None = None
+        if raw_force is not None:
+            if isinstance(raw_force, bool) or not isinstance(
+                    raw_force, (int, float)):
+                raise TrajectoryFormatError(
+                    f"{where}: gripper record forceN must be a number")
+            force = float(raw_force)
+        return GripperSample(float(t), float(opening), force)

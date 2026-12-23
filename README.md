@@ -6,7 +6,7 @@ litearm-tool-trajectory records LiteArm joint trajectories and plays them back t
 
 ## Status
 
-Recording, storage, playback, optional gripper events, and the end-of-playback settle window are implemented. The CLI (`record`, `play`, `info`) and the Python API share one JSON Lines trajectory format.
+Recording, storage, playback, optional gripper events, an optional continuous gripper channel, and configurable end-of-playback settle/follow holds are implemented. The CLI (`record`, `play`, `info`) and the Python API share one JSON Lines trajectory format.
 
 ## Requirements
 
@@ -45,7 +45,11 @@ The arm is enabled if needed and enters zero-gravity hand-guiding; drag it and p
 litearm-tool-trajectory play teach.jsonl --port /dev/ttyACM0 --speed 0.5
 ```
 
-The player moves to the first sample with `movej_sync`, then streams the trajectory to `Arm.joint_follow` at 100 Hz (rates below the 10 Hz command watchdog are rejected). After a clean pass it keeps streaming the last reference with zero velocity for `--settle` seconds (default 0.2, `0` disables), so the firmware reference and joint velocity converge before switching gains, and then finishes with a `movej_sync` (`movej` fallback) hold at the last target. `--no-approach`, `--no-hold`, `--kp`, `--kd` (scalar or one value per joint), `--loops`, `--settle` and `--disable-after` adjust the behavior. No final hold is sent after a fault or a failed gripper event.
+The player moves to the first sample with `movej_sync`, then streams the trajectory to `Arm.joint_follow` at 100 Hz (rates below the 10 Hz command watchdog are rejected). After a clean pass it keeps streaming the last reference with zero velocity for `--settle` seconds (default 0.2, `0` disables), so the firmware reference and joint velocity converge before switching gains, and then finishes with a `movej_sync` (`movej` fallback) hold at the last target.
+
+With `--hold-mode follow --hold-duration S` (default duration 1.0 s), it instead keeps streaming zero-velocity `joint_follow` frames at the last target for S seconds and does **not** issue the final movej: the firmware movej endpoint rings under gravity even after a long settle (issue #7). Interrupting the stream still gets the safety hold move; interrupting the follow hold does not. When the follow hold ends and the player returns, the firmware falls back to its fail-soft position hold. API callers can pass `hold_s=None` to keep the servo loop alive until `stop_event`/Ctrl+C (a caller-driven keepalive).
+
+`--no-approach`, `--no-hold`, `--kp`, `--kd` (scalar or one value per joint), `--loops`, `--settle`, `--hold-mode`, `--hold-duration` and `--disable-after` adjust the behavior. No final hold is sent after a fault or a failed gripper event.
 
 #### Gripper events (Python API)
 
@@ -68,6 +72,31 @@ During playback the arm holds the current interpolated pose with zero velocity w
 - `check_ready()` (optional) returns `None`/`True` when ready, `False` or `(False, reason)` when disconnected, disabled, e-stopped, faulted or not calibrated, or raises.
 
 `gripper_timeout_s` (default 60 s) bounds each action. A missing or unready adapter refuses the trajectory before the arm moves. A failed action aborts playback and raises `PlaybackError` with structured `stage`, `event_index`/`event_total`, `action`, `force_n`, `sample_index`/`sample_total` and `cause` fields. The CLI has no gripper adapter, so it refuses event-carrying trajectories.
+
+#### Continuous gripper channel (Python API)
+
+A trajectory can also carry a continuous gripper opening (and optional force) channel on the same clock as the joints. `record()` returns joint samples only, but the `on_sample` callback lets a host latch gripper telemetry on each captured timestamp:
+
+```python
+from litearm_tool_trajectory import GripperSample, record
+
+captured = []
+
+def on_sample(sample):
+    captured.append(GripperSample(
+        sample.t, gripper_opening_mm(), gripper_force_n()))
+
+trajectory = record(arm, on_sample=on_sample)
+trajectory = trajectory.with_gripper_samples(captured)
+```
+
+During playback the engine streams the interpolated opening at the streaming rate, scaled by `speed`, in every phase: continuously while the blocking approach move runs, every joint-follow tick, every hold frame while a discrete event runs, and the settle/follow hold. The adapter is duck-typed and the package still imports no gripper SDK:
+
+- `follow(opening_mm, rate_mm_s=...)` commands the interpolated opening. `rate_mm_s` is the channel's local slope (absolute mm/s in playback time) as a smoothing/rate-limiting hint. It is called at the stream rate, so it must not block for long.
+- `stop()` aborts the stream on stop, fault or abort. One adapter serves events and the channel, and `stop()` may be called more than once when both are combined, so make it idempotent.
+- `check_ready()` (optional) has the same contract as for events.
+
+A trajectory with a gripper channel is refused before any arm motion if no adapter is supplied or it lacks `follow()`/`stop()`. It may be combined with discrete events; the adapter then needs `grasp`/`release`/`stop` as well. `PlaybackStats.gripper_frames` reports how many `follow()` commands were sent. The CLI has no adapter, so it refuses these trajectories too.
 
 ### Mounting orientation
 
@@ -120,25 +149,31 @@ finally:
 
 - `record` enables the arm when needed to enter zero-gravity mode. `--disable-after` disables it again only if this tool enabled it.
 - Playback must keep resending `joint_follow`; stopping without a hold drops the firmware into fail-soft after 0.1 s. By default the player attempts a final hold move, including on Ctrl+C (`--no-hold` disables it, and no hold is possible if playback fails before the first command). No hold is attempted after a fault or a failed gripper action.
-- The settle window is only sent after a clean pass with `hold=True`; it is skipped when playback is interrupted. During a gripper event the arm keeps receiving zero-velocity hold frames at the streaming rate, so the firmware never times out of joint-follow.
+- The settle window / follow hold is only sent after a clean pass with `hold=True`. Interrupting the stream skips it and still issues the safety hold move; interrupting a follow hold just ends it. During a gripper event the arm keeps receiving zero-velocity hold frames at the streaming rate, so the firmware never times out of joint-follow.
+- In `--hold-mode follow` the arm stays in joint-follow for the hold and then falls back to the firmware's fail-soft position hold when playback returns. API callers who need the servo hold to continue indefinitely pass `hold_s=None` and stop it through `stop_event`.
+- A continuous gripper stream is stopped on every abort, fault and stop, but not on a clean completion — the host decides what the gripper should do after playback.
 - The firmware clamps `joint_follow` targets to the soft limits and slews them with its own joint-follow speed table; `dq` is a velocity reference, not a rate limit.
 - Set the mounting vector to match the physical installation. A wrong gravity vector makes `joint_follow` compensation push the arm the wrong way; the value stays in RAM until power-off or another tool changes it.
 - Check the workspace before playback: the approach to the first sample and the final hold are real motions.
 
 ## Trajectory format
 
-JSON Lines: one metadata object, one object per sample, then optional gripper-event objects.
+JSON Lines: one metadata object, one object per joint sample, then optional gripper-event and gripper-channel objects.
 
 ```json
-{"type": "meta", "format": "litearm-tool-trajectory", "version": 2, "n_joints": 7, "rate_hz": 100.0, "source": "zero_g", "created": "...", "firmware": "Litearm..."}
+{"type": "meta", "format": "litearm-tool-trajectory", "version": 3, "n_joints": 7, "rate_hz": 100.0, "source": "zero_g", "created": "...", "firmware": "Litearm..."}
 {"type": "sample", "t": 0.0, "q": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "dq": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
 {"type": "event", "sampleIndex": 120, "action": "grasp", "forceN": 15.0}
 {"type": "event", "sampleIndex": 480, "action": "release"}
+{"type": "gripper", "t": 0.0, "openingMm": 5.0, "forceN": 0.2}
+{"type": "gripper", "t": 0.01, "openingMm": 6.4, "forceN": 0.3}
 ```
 
 Times are seconds relative to the first sample; `q` is radians and `dq` radians per second. `sampleIndex` is a 0-based index into the samples. `grasp` requires `forceN` within 0..40 N (0 = plain close); `release` must omit it. Events are stable-sorted by sample index and capped at 1000.
 
-Version 1 files contain samples only. Trajectories with events are written as version 2; trajectories without events keep writing version 1, so existing files are unchanged and old readers reject event files cleanly. If samples are trimmed, edited or resampled, rebuild the events and revalidate them with `validate_events()` — the format stores indices, not times.
+`type: "gripper"` rows form the continuous channel: `t` is on the same trajectory clock, `openingMm` is the gripper opening in millimetres (>= 0), and `forceN` is an optional measured force in newtons (>= 0). Times must be finite, strictly increasing and inside the joint-sample time range; force may be omitted (`null`). Rows are written after the samples and events, but the reader accepts them in any order.
+
+Version 1 files contain samples only; version 2 adds events; version 3 adds the continuous channel. Files are written with the lowest version that represents their contents, so trajectories without gripper data are byte-for-byte unchanged and older readers reject newer files cleanly. If samples are trimmed, edited or resampled, rebuild the events and revalidate them with `validate_events()` — the format stores event indices, not times. The gripper channel stores times, so it stays aligned, but samples outside the new duration must be trimmed and revalidated with `validate_gripper_samples()`.
 
 ## Documentation
 

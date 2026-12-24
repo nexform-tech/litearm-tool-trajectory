@@ -709,6 +709,22 @@ def test_play_follow_failure_in_approach_reports_the_stage() -> None:
     assert arm.movej_sync_calls == []
 
 
+def test_play_approach_arm_failure_with_channel_is_structured() -> None:
+    clock = FakeClock()
+    arm = FakeArm(clock, n=2, enabled=True)
+    error = RuntimeError("approach bus lost")
+    arm.movej_error = error
+    gripper = FakeGripper(arm)
+
+    with pytest.raises(PlaybackError, match="approach bus lost") as info:
+        play(arm, make_trajectory(channel()), approach=True, hold=False,
+             gripper=gripper, clock=clock, sleep=clock.sleep)
+
+    assert info.value.stage == "approach"
+    assert info.value.cause is error
+    assert gripper.stop_calls == 1
+
+
 def test_play_combined_event_trajectory_requires_both_hook_sets() -> None:
     clock = FakeClock()
     arm = FakeArm(clock, n=2, enabled=True)

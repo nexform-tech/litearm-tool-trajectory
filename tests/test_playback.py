@@ -199,13 +199,30 @@ def test_play_approach_failure_still_disables_when_requested() -> None:
     arm = FakeArm(clock, n=2, enabled=False)
     arm.movej_error = RuntimeError("approach rejected")
 
-    with pytest.raises(RuntimeError, match="approach rejected"):
+    with pytest.raises(PlaybackError, match="approach rejected") as info:
         play(arm, make_trajectory(), approach=True, disable_after=True,
              clock=clock, sleep=clock.sleep)
 
+    assert info.value.stage == "approach"
+    assert info.value.cause is arm.movej_error
     assert arm.enable_calls == 1
     assert arm.disable_calls == 1
     assert arm.enabled is False
+
+
+def test_play_stream_arm_failure_is_structured() -> None:
+    clock = FakeClock()
+    arm = FakeArm(clock, n=2, enabled=True)
+    error = RuntimeError("stream bus lost")
+    arm.joint_follow_error = error
+
+    with pytest.raises(PlaybackError, match="stream bus lost") as info:
+        play(arm, make_trajectory(), approach=False,
+             clock=clock, sleep=clock.sleep)
+
+    assert info.value.stage == "stream"
+    assert info.value.cause is error
+    assert arm.movej_sync_calls == []
 
 
 def test_play_applies_mounting_gravity() -> None:

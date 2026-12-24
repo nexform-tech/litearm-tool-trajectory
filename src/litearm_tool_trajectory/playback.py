@@ -372,7 +372,14 @@ def _approach_with_gripper(
     thread.join()
     error = outcome.get("error")
     if error is not None:
-        raise error
+        if not isinstance(error, Exception):
+            raise error
+        raise PlaybackError(
+            f"arm approach failed: {error}",
+            stage="approach",
+            sample_total=sample_total,
+            cause=error,
+        ) from error
     return frames
 
 
@@ -846,7 +853,16 @@ def play(
                         sleep=sleep,
                     )
                 else:
-                    _move_to(arm, trajectory.samples[0].q, approach_speed)
+                    try:
+                        _move_to(
+                            arm, trajectory.samples[0].q, approach_speed)
+                    except Exception as exc:  # noqa: BLE001 - structured phase
+                        raise PlaybackError(
+                            f"arm approach failed: {exc}",
+                            stage="approach",
+                            sample_total=n_samples,
+                            cause=exc,
+                        ) from exc
             stream_start = clock()
 
             try:
@@ -893,12 +909,20 @@ def play(
                                 )
                             # The event pause must not become tick debt.
                             deadline = clock()
-                        arm.joint_follow(
-                            list(sample.q),
-                            [v * speed for v in sample.dq],
-                            kp_vals,
-                            kd_vals,
-                        )
+                        try:
+                            arm.joint_follow(
+                                list(sample.q),
+                                [v * speed for v in sample.dq],
+                                kp_vals,
+                                kd_vals,
+                            )
+                        except Exception as exc:  # noqa: BLE001 - structured
+                            raise PlaybackError(
+                                f"arm joint_follow failed: {exc}",
+                                stage="stream",
+                                sample_total=n_samples,
+                                cause=exc,
+                            ) from exc
                         frames += 1
                         sent_frames += 1
                         if needs_follow:

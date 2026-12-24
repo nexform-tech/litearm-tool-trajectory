@@ -407,7 +407,8 @@ def _hold_stream(
 
     ``ticks=None`` holds until ``stop_event`` is set or Ctrl+C. Raises
     ``_StopPlayback``/``KeyboardInterrupt``; ``counts`` keeps the frames that
-    were sent before the interruption.
+    were sent before the interruption. A failed ``joint_follow`` is reported
+    as a structured ``PlaybackError`` carrying ``stage``.
     """
     if counts is None:
         counts = _HoldCounts()
@@ -416,7 +417,15 @@ def _hold_stream(
     while ticks is None or counts.frames < ticks:
         if _stop_requested(stop_event):
             raise _StopPlayback
-        arm.joint_follow(list(q), zeros, kp_vals, kd_vals)
+        try:
+            arm.joint_follow(list(q), zeros, kp_vals, kd_vals)
+        except Exception as exc:  # noqa: BLE001 - structured phase failure
+            raise PlaybackError(
+                f"arm joint_follow failed: {exc}",
+                stage=stage,
+                sample_total=sample_total,
+                cause=exc,
+            ) from exc
         counts.frames += 1
         if gripper is not None and follow_opening is not None:
             _follow_gripper(
@@ -679,7 +688,15 @@ def play(
         hold_s: Duration of the default ``"follow"`` hold in seconds. ``None``
             holds until ``stop_event`` is set or Ctrl+C (a background
             keepalive the caller drives). Must be >= 0; ``0`` skips the hold.
-            Ignored in ``"move"`` mode.
+            Ignored in ``"move"`` mode. A finite duration only extends the
+            hold: once ``play`` returns, frames stop reaching the firmware,
+            its 0.1 s command watchdog drops it into fail-soft position hold
+            and the arm can sag under gravity (measured 0.5-1.8 deg on
+            firmware Litearm1.14.5). Hosts that must keep the pose pass
+            ``None`` and end the keepalive through ``stop_event``, or keep
+            sending the final zero-velocity ``joint_follow`` themselves; a
+            later firmware ``movej`` instead switches MIT_ALL to MOVE_J and
+            trades the sag for a one-off hold offset (~0.8 deg).
         gripper: Optional duck-typed gripper adapter. Event-carrying
             trajectories need blocking ``grasp(force_n)``, ``release()`` and
             ``stop()``; a continuous gripper channel needs
@@ -699,8 +716,10 @@ def play(
 
     Raises:
         PlaybackError: On a joint-count mismatch, a faulted arm, a fault
-            reported during playback, or a failed/unready gripper adapter.
-            Gripper failures carry structured event fields.
+            reported during playback, a failed arm ``joint_follow`` during
+            the hold/settle stream, or a failed/unready gripper adapter.
+            Failures carry ``stage`` (and structured event fields for gripper
+            actions).
     """
     rate_hz = float(rate_hz)
     speed = float(speed)

@@ -338,7 +338,9 @@ def _build_parser() -> argparse.ArgumentParser:
     ply.add_argument("--hold-duration", dest="hold_s",
                      type=_non_negative_float, default=DEFAULT_HOLD_S,
                      help="seconds to hold in the default --hold-mode follow "
-                          f"(default: {DEFAULT_HOLD_S:g}; 0 skips the hold)")
+                          f"(default: {DEFAULT_HOLD_S:g}; 0 skips the hold; "
+                          "afterwards the firmware falls back to fail-soft "
+                          "and the arm may sag)")
     ply.add_argument("--disable-after", action="store_true",
                      help="disable the arm afterwards if this tool enabled it")
     _add_mount_args(ply)

@@ -45,7 +45,9 @@ litearm-tool-trajectory record --out teach.jsonl --port /dev/ttyACM0
 litearm-tool-trajectory play teach.jsonl --port /dev/ttyACM0 --speed 0.5
 ```
 
-回放器先用 `movej_sync` 移到第一个样本，再以 100 Hz 把轨迹流式下发给 `Arm.joint_follow`（低于 10 Hz 命令看门狗的频率会被拒绝）。完整跑完一遍后，默认继续以零速度 `joint_follow` 在最后一个目标上保持 `--hold-duration` 秒（默认 1.0），**不**发最终 movej —— 固件的 movej 端点即便在长时间稳定后仍会被重力激励出振铃（issue #7）。流式阶段被打断时仍会发安全保持动作；follow 保持阶段被打断则不发。follow 保持结束、回放器返回后，固件回落到 fail-soft 持位。API 调用方可以传 `hold_s=None`，让伺服环一直保持到 `stop_event`/Ctrl+C（由调用方驱动的保活）。
+回放器先用 `movej_sync` 移到第一个样本，再以 100 Hz 把轨迹流式下发给 `Arm.joint_follow`（低于 10 Hz 命令看门狗的频率会被拒绝）。完整跑完一遍后，默认继续以零速度 `joint_follow` 在最后一个目标上保持 `--hold-duration` 秒（默认 1.0），**不**发最终 movej —— 固件的 movej 端点即便在长时间稳定后仍会被重力激励出振铃（issue #7）。流式阶段被打断时仍会发安全保持动作；follow 保持阶段被打断则不发。
+
+follow 保持只在帧持续到达期间有效。`--hold-duration` 用尽、回放器返回后，固件 0.1 s 命令看门狗会把它切到 fail-soft 持位，臂会在重力下下坠（固件 Litearm1.14.5 实测 0.5–1.8°）。回放结束后仍要保持位姿的宿主必须自己驱动伺服环：传 `hold_s=None` 并通过 `stop_event`/Ctrl+C 结束保活，或继续重发最后的零速度 `joint_follow`。之后改用固件 `movej` 虽可避免下坠，但会产生一次 MIT_ALL→MOVE_J 模式切换的持位偏移（实测约 0.8°）。
 
 使用 `--hold-mode move` 回到旧行为：先以零速度流式保持 `--settle` 秒（默认 0.2），再用 `movej_sync`（无则 `movej`）保持在最后一个目标。
 
@@ -150,7 +152,7 @@ finally:
 - `record` 进入零重力模式前会按需使能机械臂。`--disable-after` 仅当是本工具使能时才会在结束后失能。
 - 回放必须持续重发 `joint_follow`；若不保持，固件在 0.1 s 后进入 fail-soft。默认情况下回放器会在结束时继续零速度 follow 保持；`--hold-mode move` 则尝试最后的保持动作，按 Ctrl+C 时也一样（`--no-hold` 可关闭；首帧命令前就失败时无法保持）。发生故障或夹爪动作失败后不会再发保持。
 - follow 保持（以及 move 模式的稳定窗口）只在完整跑完且 `hold=True` 时发送。流式阶段被打断则跳过并仍发安全保持动作；follow 保持被打断则只是结束保持。夹爪事件期间机械臂仍按流式频率接收零速度保持帧，固件不会掉出 joint-follow。
-- 默认 follow 模式下机械臂在整个保持期间留在 joint-follow；回放器返回后，固件回落到 fail-soft 持位。需要伺服保持无限延续的 API 调用方传 `hold_s=None`，并通过 `stop_event` 结束。
+- 有限时长的 follow 保持不是持续持位：回放器返回后固件回落到 fail-soft 持位，臂会在重力下下坠。需要伺服保持无限延续的 API 调用方传 `hold_s=None` 并通过 `stop_event` 结束，或自己继续重发 `joint_follow`；回放后再发固件 `movej` 的宿主应预期一次 MIT_ALL→MOVE_J 模式切换偏移。
 - 连续夹爪流在任何中止、故障与停止时都会被 `stop()`，但正常完成时不会——回放结束后夹爪如何动作由宿主决定。
 - 固件会把 `joint_follow` 的目标钳到软限位，并按自己的 joint-follow 速度表平滑；`dq` 是速度参考，不是限速。
 - 重力向量必须与真实安装方式一致；错误的向量会让 `joint_follow` 的重力补偿把臂推向错误方向。该值保存在 RAM，直到断电或被其它工具改写。

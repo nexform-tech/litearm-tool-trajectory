@@ -645,6 +645,52 @@ def test_play_follow_failure_in_follow_hold_reports_the_stage() -> None:
     assert arm.movej_sync_calls == []
 
 
+def test_play_arm_follow_failure_in_follow_hold_reports_the_stage() -> None:
+    clock = FakeClock()
+    arm = FakeArm(clock, n=2, enabled=True)
+    error = RuntimeError("servo bus timeout")
+    base = arm.joint_follow
+
+    def fail_on_hold_frame(q, dq, kp, kd):
+        if len(arm.joint_follow_calls) == 3:  # after the three stream ticks
+            raise error
+        base(q, dq, kp, kd)
+
+    arm.joint_follow = fail_on_hold_frame
+
+    with pytest.raises(PlaybackError, match="servo bus timeout") as info:
+        play(arm, make_trajectory(), approach=False, hold_mode="follow",
+             hold_s=0.2, clock=clock, sleep=clock.sleep)
+
+    assert info.value.stage == "hold"
+    assert info.value.cause is error
+    assert arm.movej_sync_calls == []
+    assert arm.movej_calls == []
+
+
+def test_play_arm_follow_failure_in_settle_reports_the_stage() -> None:
+    clock = FakeClock()
+    arm = FakeArm(clock, n=2, enabled=True)
+    error = RuntimeError("settle bus timeout")
+    base = arm.joint_follow
+
+    def fail_on_settle_frame(q, dq, kp, kd):
+        if len(arm.joint_follow_calls) == 3:  # after the three stream ticks
+            raise error
+        base(q, dq, kp, kd)
+
+    arm.joint_follow = fail_on_settle_frame
+
+    with pytest.raises(PlaybackError, match="settle bus timeout") as info:
+        play(arm, make_trajectory(), approach=False, settle_s=0.2,
+             hold_mode="move", clock=clock, sleep=clock.sleep)
+
+    assert info.value.stage == "settle"
+    assert info.value.cause is error
+    assert arm.movej_sync_calls == []
+    assert arm.movej_calls == []
+
+
 def test_play_follow_failure_in_approach_reports_the_stage() -> None:
     clock = FakeClock()
     arm = FakeArm(clock, n=2, enabled=True)

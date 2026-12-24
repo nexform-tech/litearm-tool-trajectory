@@ -11,11 +11,11 @@ streamed with zero velocity while an injected duck-typed gripper adapter runs
 the recorded grasp/release action. A continuous gripper channel is streamed on
 the same trajectory clock (``follow()``) through every playback phase.
 
-After normal streaming either a short settle window keeps the last reference
-alive before the final hold move (``hold_mode="move"``), or the engine keeps
-streaming zero-velocity joint-follow frames for a configurable duration
-(``hold_mode="follow"``) so the hand-off to a firmware move cannot excite the
-endpoint ringing reported in issue #7.
+After normal streaming the engine keeps streaming zero-velocity joint-follow
+frames for a configurable duration (``hold_mode="follow"``, the default) so the
+hand-off to a firmware move cannot excite the endpoint ringing reported in
+issue #7. ``hold_mode="move"`` opts into the legacy short settle plus final
+``movej`` hold.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ DEFAULT_KP = 30.0
 DEFAULT_KD = 1.0
 DEFAULT_SETTLE_S = 0.2
 DEFAULT_GRIPPER_TIMEOUT_S = 60.0
-DEFAULT_HOLD_MODE = "move"
+DEFAULT_HOLD_MODE = "follow"
 HOLD_MODES = ("move", "follow")
 DEFAULT_HOLD_S = 1.0
 
@@ -655,25 +655,31 @@ def play(
         approach: Move to the first sample with ``movej_sync`` before streaming.
         approach_speed: ``speed`` argument (0..1) for the approach move.
         loops: Number of times to play the trajectory.
-        hold: Command a final ``movej`` to the last target so the arm holds.
-            No hold is sent after a fault or failed gripper event.
-        hold_speed: ``speed`` argument (0..1) for the final hold move.
+        hold: Whether to hold at the end. In the default ``"follow"`` mode the
+            engine keeps streaming zero-velocity ``joint_follow`` for
+            ``hold_s``; in ``"move"`` mode it commands a final ``movej`` to the
+            last target. No hold is sent after a fault or failed gripper
+            event.
+        hold_speed: ``speed`` argument (0..1) for the final hold move; move
+            mode only.
         settle_s: In ``hold_mode="move"``, after a clean pass keep streaming
             the last reference with zero velocity for this many seconds before
             the hold move, so the firmware reference and joint velocity
             converge before switching out of joint-follow. ``0`` disables the
             settle window. Ignored in ``hold_mode="follow"``, where the hold
             itself uses the joint-follow loop.
-        hold_mode: End-of-playback strategy. ``"move"`` (default) settles and
-            then issues a final ``movej_sync``/``movej`` hold; ``"follow"``
-            keeps streaming zero-velocity ``joint_follow`` frames at the last
+        hold_mode: End-of-playback strategy. ``"follow"`` (default) keeps
+            streaming zero-velocity ``joint_follow`` frames at the last
             reference for ``hold_s`` seconds and does not command a hold move,
-            avoiding the firmware movej endpoint ringing (issue #7). In
-            ``"follow"`` mode an interruption during streaming still gets the
-            safety hold move; an interruption during the follow hold does not.
-        hold_s: Duration of the ``hold_mode="follow"`` hold in seconds. ``None``
+            avoiding the firmware movej endpoint ringing (issue #7).
+            ``"move"`` opts into the legacy settle plus final
+            ``movej_sync``/``movej`` hold. In ``"follow"`` mode an
+            interruption during streaming still gets the safety hold move; an
+            interruption during the follow hold does not.
+        hold_s: Duration of the default ``"follow"`` hold in seconds. ``None``
             holds until ``stop_event`` is set or Ctrl+C (a background
             keepalive the caller drives). Must be >= 0; ``0`` skips the hold.
+            Ignored in ``"move"`` mode.
         gripper: Optional duck-typed gripper adapter. Event-carrying
             trajectories need blocking ``grasp(force_n)``, ``release()`` and
             ``stop()``; a continuous gripper channel needs

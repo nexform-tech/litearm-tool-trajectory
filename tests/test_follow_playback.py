@@ -306,6 +306,7 @@ def test_play_keeps_the_gripper_at_the_last_opening_during_settle() -> None:
         rate_hz=100.0,
         approach=False,
         settle_s=0.2,
+        hold_mode="move",
         gripper=gripper,
         clock=clock,
         sleep=clock.sleep,
@@ -328,6 +329,7 @@ def test_play_streams_the_gripper_during_event_pauses() -> None:
         rate_hz=100.0,
         approach=False,
         settle_s=0.0,
+        hold_mode="move",
         gripper=gripper,
         clock=clock,
         sleep=clock.sleep,
@@ -391,6 +393,27 @@ def test_play_follow_mode_works_without_a_gripper_channel() -> None:
     assert stats.hold_frames == 10
     assert len(arm.joint_follow_calls) == 13
     assert arm.movej_sync_calls == []
+
+
+def test_play_defaults_to_follow_hold() -> None:
+    clock = FakeClock()
+    arm = FakeArm(clock, n=2, enabled=True)
+
+    stats = play(
+        arm,
+        make_trajectory(),
+        rate_hz=100.0,
+        approach=False,
+        settle_s=0.2,
+        clock=clock,
+        sleep=clock.sleep,
+    )
+
+    assert stats.hold_frames == 100
+    assert stats.settle_frames == 0
+    assert len(arm.joint_follow_calls) == 103
+    assert arm.movej_sync_calls == []
+    assert arm.movej_calls == []
 
 
 def test_play_follow_mode_hold_disabled() -> None:
@@ -513,6 +536,7 @@ def test_play_stop_during_settle_stops_the_gripper_stream() -> None:
         rate_hz=100.0,
         approach=False,
         settle_s=0.5,
+        hold_mode="move",
         gripper=gripper,
         stop_event=stop,
         clock=clock,
@@ -589,7 +613,8 @@ def test_play_follow_failure_in_settle_reports_the_stage() -> None:
 
     with pytest.raises(PlaybackError, match="late failure") as info:
         play(arm, make_trajectory(channel()), approach=False, settle_s=0.2,
-             gripper=gripper, clock=clock, sleep=clock.sleep)
+             hold_mode="move", gripper=gripper, clock=clock,
+             sleep=clock.sleep)
 
     assert info.value.stage == "settle"
     assert info.value.cause is error

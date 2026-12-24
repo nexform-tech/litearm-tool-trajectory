@@ -330,13 +330,14 @@ def _build_parser() -> argparse.ArgumentParser:
                           "0 disables; move mode only)")
     ply.add_argument("--hold-mode", choices=HOLD_MODES,
                      default=DEFAULT_HOLD_MODE,
-                     help="end-of-playback strategy: 'move' issues a final "
-                          "movej hold; 'follow' keeps streaming zero-velocity "
-                          "joint_follow and skips the movej hand-off "
+                     help="end-of-playback strategy: 'follow' keeps streaming "
+                          "zero-velocity joint_follow and skips the movej "
+                          "hand-off (avoids endpoint ringing); 'move' settles "
+                          "and issues a final movej hold "
                           f"(default: {DEFAULT_HOLD_MODE})")
     ply.add_argument("--hold-duration", dest="hold_s",
                      type=_non_negative_float, default=DEFAULT_HOLD_S,
-                     help="seconds to hold in --hold-mode follow "
+                     help="seconds to hold in the default --hold-mode follow "
                           f"(default: {DEFAULT_HOLD_S:g}; 0 skips the hold)")
     ply.add_argument("--disable-after", action="store_true",
                      help="disable the arm afterwards if this tool enabled it")

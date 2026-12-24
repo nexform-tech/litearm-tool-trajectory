@@ -171,12 +171,12 @@ def test_play_hold_defaults_and_choices() -> None:
     parser = _build_parser()
 
     args = parser.parse_args(["play", "t.jsonl"])
-    assert args.hold_mode == "move"
+    assert args.hold_mode == "follow"
     assert args.hold_s == 1.0
 
     args = parser.parse_args(
-        ["play", "t.jsonl", "--hold-mode", "follow", "--hold-duration", "0.5"])
-    assert args.hold_mode == "follow"
+        ["play", "t.jsonl", "--hold-mode", "move", "--hold-duration", "0.5"])
+    assert args.hold_mode == "move"
     assert args.hold_s == 0.5
 
     with pytest.raises(SystemExit):

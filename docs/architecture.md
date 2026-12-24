@@ -44,13 +44,12 @@ modules import no hardware SDK and the tests run without a robot.
    every phase: the blocking approach move runs in a worker thread while the
    channel keeps sending the first opening, and the stream continues on every
    tick, event hold frame, settle and hold.
-   After a clean pass, `hold_mode="move"` streams the last reference for
-   `settle_s` and then issues the final hold move, avoiding a
-   reference/velocity/gain step at hand-off. `hold_mode="follow"` instead
-   keeps streaming zero-velocity `joint_follow` frames for `hold_s` seconds
-   and skips the movej hand-off, which avoids the firmware movej endpoint
-   ringing under gravity (issue #7). A fault aborts without the hold; a
-   continuous gripper stream is stopped on every abort/fault/stop.
+   After a clean pass, the default `hold_mode="follow"` keeps streaming
+   zero-velocity `joint_follow` frames for `hold_s` seconds and skips the
+   movej hand-off, which avoids the firmware movej endpoint ringing under
+   gravity (issue #7). `hold_mode="move"` opts into the legacy `settle_s`
+   plus final hold move. A fault aborts without the hold; a continuous
+   gripper stream is stopped on every abort/fault/stop.
 
 The playback sample phase is driven by the tick index, not by wall-clock time,
 so scheduling jitter cannot drop the final trajectory sample; the wall clock
@@ -77,13 +76,12 @@ not become tick debt.
 - Playback uses the firmware joint-follow loop instead of PC-side control, so
   gravity compensation, soft-limit clamping and reference slewing stay in the
   firmware.
-- The settle window keeps the last reference and zero velocity streaming before
-  the hold move, so the firmware does not see a reference/velocity/gain step
-  when it leaves joint-follow. `hold_mode="follow"` extends that idea into the
-  hand-off itself: the arm never leaves joint-follow during a completed pass,
-  so the firmware movej endpoint (which rings under gravity even after a long
-  settle) is not exercised. Interrupting a stream still gets the safety hold
-  move; interrupting a follow hold does not.
+- The default follow hold extends the settle idea into the hand-off itself:
+  the arm never leaves joint-follow during a completed pass, so the firmware
+  movej endpoint (which rings under gravity even after a long settle) is not
+  exercised. The legacy settle plus movej hold remains available through
+  `hold_mode="move"`. Interrupting a stream still gets the safety hold move;
+  interrupting a follow hold does not.
 - Gripper events are stored in format version 2 and the continuous channel in
   version 3; files keep the lowest version that represents their contents, so
   existing v1/v2 files and older readers are unaffected. Continuous samples

@@ -17,6 +17,7 @@ from litearm_tool_trajectory.playback import PlaybackStats, _expand_gains
 from litearm_tool_trajectory.recording import RecordingError
 from litearm_tool_trajectory.trajectory import (
     GripperEvent,
+    GripperSample,
     Sample,
     Trajectory,
 )
@@ -141,6 +142,76 @@ def test_info_reports_event_count(tmp_path, capsys) -> None:
     assert main(["info", str(path)]) == 0
 
     assert "events: 2" in capsys.readouterr().out
+
+
+def test_info_reports_the_gripper_channel(tmp_path, capsys) -> None:
+    trajectory = Trajectory(
+        samples=[
+            Sample(0.0, (0.0, 0.0), (0.0, 0.0)),
+            Sample(0.1, (1.0, 1.0), (0.0, 0.0)),
+        ],
+        n_joints=2,
+        gripper_samples=[
+            GripperSample(0.0, 10.0),
+            GripperSample(0.05, 20.0),
+            GripperSample(0.1, 30.0),
+        ],
+    )
+    path = tmp_path / "channel.jsonl"
+    trajectory.save(path)
+
+    assert main(["info", str(path)]) == 0
+
+    out = capsys.readouterr().out
+    assert "gripper samples: 3" in out
+    assert "opening 10.0-30.0 mm" in out
+
+
+def test_play_hold_defaults_and_choices() -> None:
+    parser = _build_parser()
+
+    args = parser.parse_args(["play", "t.jsonl"])
+    assert args.hold_mode == "follow"
+    assert args.hold_s == 1.0
+
+    args = parser.parse_args(
+        ["play", "t.jsonl", "--hold-mode", "move", "--hold-duration", "0.5"])
+    assert args.hold_mode == "move"
+    assert args.hold_s == 0.5
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["play", "t.jsonl", "--hold-mode", "bogus"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["play", "t.jsonl", "--hold-mode", "follow",
+             "--hold-duration", "-1"])
+
+
+def test_play_passes_hold_mode_and_duration_to_the_engine(
+        tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv(
+        "LITEARM_TOOL_TRAJECTORY_CONFIG", str(tmp_path / "missing.json"))
+    path = write_trajectory(tmp_path)
+    captured: dict = {}
+
+    class DummyArm:
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli_mod, "_open_arm", lambda *a, **k: DummyArm())
+
+    def fake_play(*args, **kwargs):
+        captured.update(kwargs)
+        return PlaybackStats(frames=3, late_ticks=0, elapsed_s=0.0)
+
+    monkeypatch.setattr(cli_mod, "play", fake_play)
+
+    assert main([
+        "play", path, "--hold-mode", "follow", "--hold-duration", "0.7",
+    ]) == 0
+
+    assert captured["hold_mode"] == "follow"
+    assert captured["hold_s"] == 0.7
 
 
 def test_mount_arguments_parse_and_are_mutually_exclusive() -> None:

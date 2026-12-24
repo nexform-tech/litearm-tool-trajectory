@@ -179,14 +179,17 @@ class FakeGripper:
     def __init__(self, arm=None):
         self.arm = arm
         self.calls: list[tuple[str, float | None, int | None]] = []
+        self.follow_calls: list[tuple[float, float]] = []
         self.stop_calls = 0
         self.check_ready_calls = 0
         self.ready = True
         self.ready_error: Exception | None = None
         self.grasp_error: Exception | None = None
         self.release_error: Exception | None = None
+        self.follow_error: Exception | None = None
         self.blocking = False
         self.on_call = None
+        self.on_follow = None
         self.stopped = threading.Event()
 
     def check_ready(self):
@@ -217,6 +220,16 @@ class FakeGripper:
         self._wait_if_blocking()
         if self.release_error is not None:
             raise self.release_error
+
+    def follow(self, opening_mm, rate_mm_s: float = 0.0) -> None:
+        call = (float(opening_mm), float(rate_mm_s))
+        self.follow_calls.append(call)
+        if self.arm is not None:
+            self.arm.call_log.append(("follow",) + call)
+        if self.on_follow is not None:
+            self.on_follow()
+        if self.follow_error is not None:
+            raise self.follow_error
 
     def stop(self) -> None:
         self.stop_calls += 1

@@ -16,6 +16,14 @@ frames for a configurable duration (``hold_mode="follow"``, the default) so the
 hand-off to a firmware move cannot excite the endpoint ringing reported in
 issue #7. ``hold_mode="move"`` opts into the legacy short settle plus final
 ``movej`` hold.
+
+Accelerated playback (``speed > 1``) is preflighted against the firmware
+joint-follow speed limit (``jp->jf_vel_max``): every joint's peak trajectory
+velocity times ``speed`` must stay within its limit, otherwise the request is
+rejected with a structured precondition error (or clamped to the largest
+trackable speed with ``clamp_speed=True``) instead of streaming a reference
+faster than the firmware slew can follow, which cuts corners through points
+that were never taught.
 """
 
 from __future__ import annotations
@@ -40,6 +48,13 @@ DEFAULT_GRIPPER_TIMEOUT_S = 60.0
 DEFAULT_HOLD_MODE = "follow"
 HOLD_MODES = ("move", "follow")
 DEFAULT_HOLD_S = 1.0
+
+#: Default per-joint joint-follow speed limit in rad/s (firmware
+#: ``jf_vel_max``, 0x26 item31, defaults of the 7-joint LiteArm, firmware
+#: 1.14.3+). The accelerated-playback preflight compares
+#: ``peak |dq_i| * speed`` against this table when no ``max_joint_speed`` is
+#: given and the trajectory has 7 joints.
+DEFAULT_MAX_JOINT_SPEED = (6.283, 6.283, 5.864, 5.864, 20.944, 20.944, 20.944)
 
 #: The firmware leaves the joint-follow session when it is not resent for
 #: 0.1 s (fail-soft). Refuse rates that cannot keep it alive.
@@ -67,7 +82,10 @@ class PlaybackError(RuntimeError):
     1-based ``event_index``, ``event_total``, ``action``, ``force_n``, the
     attached ``sample_index`` and ``sample_total``. Continuous ``follow()``
     failures carry the phase in ``stage`` and the adapter exception in
-    ``cause``.
+    ``cause``. An accelerated-playback preflight rejection carries the binding
+    0-based ``joint_index``, its peak recorded speed ``joint_speed`` (rad/s),
+    the allowed ``speed_limit`` (rad/s), the ``requested_speed`` and the
+    largest trackable speed factor ``max_speed``.
     """
 
     def __init__(
@@ -82,6 +100,11 @@ class PlaybackError(RuntimeError):
         sample_index: int | None = None,
         sample_total: int | None = None,
         cause: BaseException | None = None,
+        joint_index: int | None = None,
+        joint_speed: float | None = None,
+        speed_limit: float | None = None,
+        requested_speed: float | None = None,
+        max_speed: float | None = None,
     ):
         super().__init__(message)
         self.stage = stage
@@ -92,6 +115,11 @@ class PlaybackError(RuntimeError):
         self.sample_index = sample_index
         self.sample_total = sample_total
         self.cause = cause
+        self.joint_index = joint_index
+        self.joint_speed = joint_speed
+        self.speed_limit = speed_limit
+        self.requested_speed = requested_speed
+        self.max_speed = max_speed
 
 
 class _StopPlayback(Exception):
@@ -108,7 +136,9 @@ class PlaybackStats:
     hold. Hold frames streamed while a gripper event runs are not counted in
     any of those fields. ``gripper_frames`` counts continuous ``follow()``
     commands sent to the gripper adapter (approach, stream, event pauses,
-    settle and hold).
+    settle and hold). ``effective_speed`` is the speed factor actually used:
+    the requested ``speed`` unless the accelerated-playback preflight clamped
+    it to the largest trackable speed.
     """
 
     frames: int
@@ -118,6 +148,7 @@ class PlaybackStats:
     settle_frames: int = 0
     hold_frames: int = 0
     gripper_frames: int = 0
+    effective_speed: float = 1.0
 
 
 def _expand_gains(value: float | Sequence[float], n: int, name: str) -> list[float]:
@@ -128,7 +159,17 @@ def _expand_gains(value: float | Sequence[float], n: int, name: str) -> list[flo
     elif isinstance(value, str):
         raise ValueError(f"{name} must be a number or a sequence of numbers")
     else:
-        vals = [float(v) for v in value]
+        try:
+            raw = list(value)
+        except TypeError:
+            raise ValueError(
+                f"{name} must be a number or a sequence of numbers") from None
+        if any(isinstance(v, bool) for v in raw):
+            raise ValueError(f"{name} must be numbers, not booleans")
+        try:
+            vals = [float(v) for v in raw]
+        except (TypeError, ValueError):
+            raise ValueError(f"{name} must contain only numbers") from None
     if len(vals) == 1:
         vals = vals * n  # one value broadcasts to every joint
     if len(vals) != n:
@@ -137,6 +178,88 @@ def _expand_gains(value: float | Sequence[float], n: int, name: str) -> list[flo
     if not all(math.isfinite(v) for v in vals):
         raise ValueError(f"{name} contains non-finite values")
     return vals
+
+
+def _expand_speed_limits(
+    value: float | Sequence[float] | None, n_joints: int
+) -> tuple[float, ...] | None:
+    """Per-joint joint-follow speed limits (rad/s), or ``None`` when unknown.
+
+    ``None`` selects the 7-joint LiteArm firmware defaults when the joint count
+    matches; other joint counts have no default limit.
+    """
+    if value is None:
+        return (
+            DEFAULT_MAX_JOINT_SPEED
+            if n_joints == len(DEFAULT_MAX_JOINT_SPEED) else None)
+    vals = _expand_gains(value, n_joints, "max_joint_speed")
+    if not all(v > 0.0 for v in vals):
+        raise ValueError("max_joint_speed values must be positive")
+    return tuple(vals)
+
+
+def _peak_joint_speeds(trajectory: Trajectory) -> tuple[float, ...]:
+    """Per-joint peak speed (rad/s) of the recorded trajectory at 1x speed.
+
+    Takes the larger of the recorded ``dq`` samples and the adjacent-sample
+    secant speed ``|q[i+1] - q[i]| / dt``, so both the velocity feed-forward
+    and the interpolated path slope are covered.
+    """
+    peaks = [0.0] * trajectory.n_joints
+    prev = None
+    for sample in trajectory.samples:
+        for i, v in enumerate(sample.dq):
+            if abs(v) > peaks[i]:
+                peaks[i] = abs(v)
+        if prev is not None:
+            span = sample.t - prev.t
+            for i, (a, b) in enumerate(zip(prev.q, sample.q)):
+                speed = abs(b - a) / span
+                if speed > peaks[i]:
+                    peaks[i] = speed
+        prev = sample
+    return tuple(peaks)
+
+
+def _trackable_speed(
+    trajectory: Trajectory, speed_limits: Sequence[float]
+) -> tuple[float, int, float, float]:
+    """``(max_speed, joint_index, joint_speed, speed_limit)`` at the binding.
+
+    ``max_speed`` is the largest speed factor that keeps every joint's peak
+    velocity within its limit (``inf`` for a motionless trajectory); the
+    other three fields describe the joint that limits it.
+    """
+    peaks = _peak_joint_speeds(trajectory)
+    max_speed = math.inf
+    index = 0
+    for i, (peak, limit) in enumerate(zip(peaks, speed_limits)):
+        if peak <= 0.0:
+            continue
+        cap = limit / peak
+        if cap < max_speed:
+            max_speed, index = cap, i
+    return max_speed, index, peaks[index], speed_limits[index]
+
+
+def max_playback_speed(
+    trajectory: Trajectory,
+    *,
+    max_joint_speed: float | Sequence[float] | None = None,
+) -> float:
+    """Largest playback speed factor the joint-follow rate limit can track.
+
+    The recorded path is kept: ``speed`` may be raised up to this factor
+    without any joint's peak velocity (the larger of the recorded ``dq`` and
+    the adjacent-sample secant speed, times ``speed``) exceeding its limit.
+    Returns ``math.inf`` when the trajectory has no motion, or when no limit
+    is known (the trajectory does not have 7 joints and no ``max_joint_speed``
+    was given). Raises ``ValueError`` for an invalid ``max_joint_speed``.
+    """
+    limits = _expand_speed_limits(max_joint_speed, trajectory.n_joints)
+    if limits is None:
+        return math.inf
+    return _trackable_speed(trajectory, limits)[0]
 
 
 def _state_of(msg):
@@ -657,6 +780,8 @@ def play(
     disable_after: bool = False,
     fault_check_every: int = 10,
     gravity: Sequence[float] | None = None,
+    max_joint_speed: float | Sequence[float] | None = None,
+    clamp_speed: bool = False,
 ) -> PlaybackStats:
     """Stream ``trajectory`` to the arm with ``joint_follow`` at ``rate_hz``.
 
@@ -665,7 +790,14 @@ def play(
         trajectory: Validated trajectory to play.
         rate_hz: Streaming rate; must be at least 10 Hz (the firmware drops out
             of the servo loop after 0.1 s without a command).
-        speed: Playback speed factor (``2.0`` = twice as fast).
+        speed: Playback speed factor (``2.0`` = twice as fast). The timeline
+            is compressed, the ``dq`` velocity feed-forward and the continuous
+            gripper channel rate are scaled by ``speed``, and discrete gripper
+            events fire at the scaled times. Speeds above ``1.0`` are
+            preflighted against the joint-follow speed limit: every joint's
+            peak trajectory speed times ``speed`` must stay within its limit,
+            or :class:`PlaybackError` is raised with ``stage="precondition"``
+            (see ``max_joint_speed`` and ``clamp_speed``).
         kp: Position gain, scalar or one value per joint.
         kd: Damping gain, scalar or one value per joint.
         approach: Move to the first sample with ``movej_sync`` before streaming.
@@ -717,16 +849,32 @@ def play(
         fault_check_every: Poll the cached state every N frames; 0 disables.
         gravity: Optional base-frame gravity vector for the mounting; written
             to the firmware (RAM only) before playback starts.
+        max_joint_speed: Per-joint joint-follow speed limit in rad/s (scalar
+            or one value per joint) used to preflight ``speed > 1``. The
+            default is the 7-joint LiteArm firmware table
+            (``DEFAULT_MAX_JOINT_SPEED``: ``jf_vel_max``, 0x26 item31) when
+            the trajectory has 7 joints; with another joint count no limit is
+            known and accelerated playback is not preflighted unless this is
+            given. Invalid values raise ``ValueError``. Speeds up to ``1.0``
+            are never preflighted.
+        clamp_speed: When the requested ``speed > 1`` is not trackable but a
+            trackable speed of at least 1x exists, play at the largest
+            trackable speed instead of raising :class:`PlaybackError`. The log
+            records the clamp and ``PlaybackStats.effective_speed`` reports the
+            speed actually used. A recording whose own peak speed exceeds the
+            limit at 1x is still refused: the clamp never slows playback below
+            real time (speeds up to 1.0 stay exempt from the preflight).
 
     Returns:
-        Playback statistics.
+        Playback statistics (``effective_speed`` is the factor actually used).
 
     Raises:
-        PlaybackError: On a joint-count mismatch, a faulted arm, a fault
-            reported during playback, a failed arm ``joint_follow`` during
-            the hold/settle stream, or a failed/unready gripper adapter.
-            Failures carry ``stage`` (and structured event fields for gripper
-            actions).
+        PlaybackError: On a joint-count mismatch, an untrackable accelerated
+            speed, a faulted arm, a fault reported during playback, a failed
+            arm ``joint_follow`` during the hold/settle stream, or a
+            failed/unready gripper adapter. Failures carry ``stage`` (and
+            structured event fields for gripper actions, or joint-limit
+            fields for an accelerated-playback rejection).
     """
     rate_hz = float(rate_hz)
     speed = float(speed)
@@ -772,14 +920,59 @@ def play(
         )
     kp_vals = _expand_gains(kp, n_joints, "kp")
     kd_vals = _expand_gains(kd, n_joints, "kd")
+    speed_limits = _expand_speed_limits(max_joint_speed, n_joints)
 
     if _stop_requested(stop_event):
-        return PlaybackStats(0, 0, 0.0, interrupted=True)
+        return PlaybackStats(
+            0, 0, 0.0, interrupted=True, effective_speed=speed)
 
     n_samples = len(trajectory.samples)
     events = tuple(trajectory.events)
     gripper_samples = tuple(trajectory.gripper_samples)
     needs_follow = bool(gripper_samples)
+
+    # Accelerated playback is only safe while the firmware joint-follow slew
+    # can follow the reference; otherwise it lags and cuts the taught corners.
+    effective_speed = speed
+    if speed > 1.0 and speed_limits is not None:
+        max_speed, joint_index, joint_speed, speed_limit = _trackable_speed(
+            trajectory, speed_limits)
+        if speed > max_speed and not math.isclose(
+                speed, max_speed, rel_tol=1e-9):
+            # Clamping only lowers an accelerated request; it never slows
+            # playback below real time, because speeds up to 1.0 are exempt
+            # from the preflight (and a tiny clamped speed would stall).
+            can_clamp = clamp_speed and (
+                max_speed >= 1.0
+                or math.isclose(max_speed, 1.0, rel_tol=1e-9))
+            if not can_clamp:
+                message = (
+                    f"speed {speed:.10g}x exceeds the joint-follow speed "
+                    f"limit on joint index {joint_index}: peak "
+                    f"{joint_speed:.10g} rad/s x {speed:.10g} = "
+                    f"{joint_speed * speed:.10g} rad/s > "
+                    f"{speed_limit:.10g} rad/s (max safe speed "
+                    f"{max_speed:.10g}x)")
+                if clamp_speed:
+                    message += (
+                        "; clamp_speed does not slow playback below 1x "
+                        "because the recording itself exceeds the limit")
+                raise PlaybackError(
+                    message,
+                    stage="precondition",
+                    sample_total=n_samples,
+                    joint_index=joint_index,
+                    joint_speed=joint_speed,
+                    speed_limit=speed_limit,
+                    requested_speed=speed,
+                    max_speed=max_speed,
+                )
+            log.warning(
+                "speed %.10gx exceeds the joint-follow speed limit on joint "
+                "index %d (max safe speed %.10gx); clamping to %.10gx",
+                speed, joint_index, max_speed, max_speed)
+            effective_speed = max_speed
+
     if events or needs_follow:
         _check_gripper(
             gripper, len(events), n_samples, needs_follow=needs_follow)
@@ -790,7 +983,7 @@ def play(
     duration = trajectory.duration
     # Number of ticks including both endpoints; wall-clock jitter must never
     # drop a sample, so the sample phase is driven by the tick index.
-    n_ticks = int(math.ceil(duration / speed * rate_hz - 1e-9)) + 1
+    n_ticks = int(math.ceil(duration / effective_speed * rate_hz - 1e-9)) + 1
     settle_ticks = (
         int(math.ceil(settle_s * rate_hz - 1e-9)) if settle_s > 0.0 else 0)
     hold_ticks = (
@@ -799,11 +992,11 @@ def play(
     check_every = int(fault_check_every)
     events_by_tick = (
         _events_by_tick(
-            trajectory, period=period, speed=speed, n_ticks=n_ticks)
+            trajectory, period=period, speed=effective_speed, n_ticks=n_ticks)
         if events else {})
     gripper_times = tuple(s.t for s in gripper_samples)
     gripper_rates = (
-        _gripper_rates(trajectory, speed) if needs_follow else ())
+        _gripper_rates(trajectory, effective_speed) if needs_follow else ())
 
     enabled_by_us = False
     frames = 0
@@ -875,7 +1068,7 @@ def play(
                             traj_t = t_last
                         else:
                             traj_t = t_first + min(
-                                tick * period * speed, duration)
+                                tick * period * effective_speed, duration)
                         sample = trajectory.sample_at(traj_t)
                         last_target = sample.q
                         follow_rate = 0.0
@@ -912,7 +1105,7 @@ def play(
                         try:
                             arm.joint_follow(
                                 list(sample.q),
-                                [v * speed for v in sample.dq],
+                                [v * effective_speed for v in sample.dq],
                                 kp_vals,
                                 kd_vals,
                             )
@@ -1039,4 +1232,5 @@ def play(
         settle_frames=settle_frames,
         hold_frames=hold_frames,
         gripper_frames=gripper_frames,
+        effective_speed=effective_speed,
     )

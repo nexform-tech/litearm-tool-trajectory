@@ -56,6 +56,20 @@ so scheduling jitter cannot drop the final trajectory sample; the wall clock
 only paces the ticks. Event pauses and end-of-playback settle/hold frames do
 not become tick debt.
 
+Accelerated playback (`speed > 1`) is a playback-time transform: the timeline,
+the `dq` feed-forward, the continuous gripper-channel rate and the discrete
+event times all scale with the effective speed, and the trajectory data is
+never rewritten. Before any motion the engine preflights the requested factor
+against the per-joint joint-follow speed limit (`DEFAULT_MAX_JOINT_SPEED`, the
+7-joint firmware 1.14.3+ `jf_vel_max` factory defaults; override with
+`max_joint_speed`) using the larger of the recorded `dq` and the
+adjacent-sample secant speed. An untrackable factor raises a structured
+precondition `PlaybackError` carrying `max_speed`; `clamp_speed=True` instead
+plays at that largest trackable factor and reports it in
+`PlaybackStats.effective_speed`, but never slows playback below 1× — a
+recording whose own peak exceeds the limit at 1× is refused either way.
+Speeds up to 1× stay unchecked (the historical behavior).
+
 ## Boundaries
 
 - This repository holds trajectory recording and playback logic.
@@ -94,6 +108,13 @@ not become tick debt.
 - The SDK is imported lazily by the CLI; `record` only needs `zero_g` /
   `get_state`, while `play` checks for `joint_follow` and reports the version
   requirement.
+- Accelerated playback is owned by the engine: `speed > 1` is preflighted
+  against the firmware joint-follow speed table (overridable with
+  `max_joint_speed`) so hosts do not have to duplicate the rate-limit math.
+  The preflight compares the larger of the recorded `dq` and the
+  adjacent-sample secant speed per joint against the limit; untrackable
+  requests raise a structured precondition error or clamp to the largest
+  trackable factor. The trajectory format is unchanged.
 - Mounting is a base-frame gravity vector stored in RAM (never flash) and
   persisted as a small XDG config (`LITEARM_TOOL_TRAJECTORY_CONFIG` overrides
   the path); the built-in default is upright, CLI flags override it per run,

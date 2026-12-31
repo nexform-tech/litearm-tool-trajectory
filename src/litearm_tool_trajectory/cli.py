@@ -96,6 +96,14 @@ def _float_list(text: str) -> list[float]:
             f"not a number list: {text!r}") from None
 
 
+def _positive_float_list(text: str) -> list[float]:
+    values = _float_list(text)
+    if not values or not all(math.isfinite(v) and v > 0.0 for v in values):
+        raise argparse.ArgumentTypeError(
+            f"must be positive numbers: {text!r}")
+    return values
+
+
 def _mount_preset(text: str) -> tuple[float, float, float]:
     try:
         return gravity_for_mount(text)
@@ -228,12 +236,17 @@ def _cmd_play(args: argparse.Namespace) -> int:
             hold_s=args.hold_s,
             disable_after=args.disable_after,
             gravity=gravity,
+            max_joint_speed=args.max_joint_speed,
+            clamp_speed=args.clamp_speed,
         )
     finally:
         arm.close()
     status = "interrupted" if stats.interrupted else "done"
     print(f"{status}: {stats.frames} frames in {stats.elapsed_s:.2f} s "
           f"(late ticks: {stats.late_ticks})")
+    if stats.effective_speed != args.speed:
+        print(f"speed clamped: {args.speed:.10g}x -> "
+              f"{stats.effective_speed:.10g}x")
     return 0
 
 
@@ -304,7 +317,19 @@ def _build_parser() -> argparse.ArgumentParser:
     ply.add_argument("--rate", type=_stream_rate, default=100.0,
                      help="streaming rate in Hz (default: 100, minimum: 10)")
     ply.add_argument("--speed", type=_positive_float, default=1.0,
-                     help="playback speed factor (default: 1.0)")
+                     help="playback speed factor (default: 1.0); speeds "
+                          "above 1 are preflighted against the joint-follow "
+                          "speed limit")
+    ply.add_argument("--max-joint-speed", type=_positive_float_list,
+                     default=None, metavar="V[,V...]",
+                     help="per-joint joint-follow speed limit in rad/s used "
+                          "to preflight --speed > 1 (scalar or comma list; "
+                          "default: the 7-joint LiteArm firmware table; "
+                          "other joint counts need this to be preflighted)")
+    ply.add_argument("--clamp-speed", action="store_true",
+                     help="when --speed exceeds the joint-follow limit, play "
+                          "at the fastest trackable speed instead of failing "
+                          "(never below 1x)")
     ply.add_argument("--kp", type=_float_list, default=[30.0],
                      help="joint-follow position gain, scalar or comma list "
                           "(default: 30)")

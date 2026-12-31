@@ -6,7 +6,7 @@ litearm-tool-trajectory records LiteArm joint trajectories and plays them back t
 
 ## Status
 
-Recording, storage, playback, optional gripper events, an optional continuous gripper channel, and configurable end-of-playback settle/follow holds are implemented. The CLI (`record`, `play`, `info`) and the Python API share one JSON Lines trajectory format.
+Recording, storage, playback, optional gripper events, an optional continuous gripper channel, configurable end-of-playback settle/follow holds, and preflighted accelerated playback are implemented. The CLI (`record`, `play`, `info`) and the Python API share one JSON Lines trajectory format.
 
 ## Requirements
 
@@ -51,7 +51,13 @@ The follow hold only lasts while frames keep arriving. When `--hold-duration` ru
 
 Use `--hold-mode move` for the previous behavior: after `--settle` seconds (default 0.2) the player issues a `movej_sync` (`movej` fallback) hold at the last target.
 
-`--no-approach`, `--no-hold`, `--kp`, `--kd` (scalar or one value per joint), `--loops`, `--settle`, `--hold-mode`, `--hold-duration` and `--disable-after` adjust the behavior. No final hold is sent after a fault or a failed gripper event.
+`--no-approach`, `--no-hold`, `--kp`, `--kd` (scalar or one value per joint), `--loops`, `--settle`, `--hold-mode`, `--hold-duration`, `--max-joint-speed`, `--clamp-speed` and `--disable-after` adjust the behavior. No final hold is sent after a fault or a failed gripper event.
+
+#### Accelerated playback (speed above 1×)
+
+`--speed` / `play(speed=...)` compresses the timeline, scales the `dq` velocity feed-forward by `speed`, scales the continuous gripper-channel rate by `speed`, and fires discrete gripper events at the scaled times; the recorded trajectory is not modified. Speeds up to 1× keep the historical unchecked behavior. Above 1× the engine preflights trackability against the firmware joint-follow speed limit (`jp->jf_vel_max`, 0x26 item31): every joint's peak recorded speed — the larger of the recorded `dq` and the adjacent-sample secant speed — times `speed` must stay within its limit, because a reference faster than the firmware slew can follow cuts corners through points that were never taught. The default limits are the 7-joint LiteArm firmware 1.14.3+ factory defaults, `DEFAULT_MAX_JOINT_SPEED = (6.283, 6.283, 5.864, 5.864, 20.944, 20.944, 20.944)` rad/s; override them with `--max-joint-speed` / `play(max_joint_speed=...)` (a scalar or one value per joint) when the unit's `jf_vel_max` table was tuned or the firmware is older. With a trajectory whose joint count is not 7 and no explicit limit, accelerated playback is not preflighted.
+
+An untrackable speed is refused before any motion with a structured `PlaybackError` (`stage="precondition"`, `joint_index` (0-based), `joint_speed`, `speed_limit`, `requested_speed`, `max_speed`). Pass `--clamp-speed` / `play(clamp_speed=True)` to play at the largest trackable speed instead when it is still at least real time; a recording whose own peak speed exceeds the limit at 1× is refused either way, because clamping never slows playback below 1× (speeds up to 1× are not preflighted). The log, the CLI output and `PlaybackStats.effective_speed` report the speed actually used. `max_playback_speed(trajectory, max_joint_speed=...)` returns that largest trackable factor without playing (`math.inf` for a motionless trajectory or when no limit is known).
 
 #### Gripper events (Python API)
 
@@ -154,7 +160,7 @@ finally:
 - The follow hold (and the move-mode settle) is only sent after a clean pass with `hold=True`. Interrupting the stream skips it and still issues the safety hold move; interrupting a follow hold just ends it. During a gripper event the arm keeps receiving zero-velocity hold frames at the streaming rate, so the firmware never times out of joint-follow.
 - A finite follow hold is not a sustained hold: when playback returns, the firmware falls back to its fail-soft position hold and the arm can sag under gravity. API callers who need the servo hold to continue indefinitely pass `hold_s=None` and stop it through `stop_event`, or keep resending `joint_follow` themselves; hosts that command a firmware `movej` after playback should expect a one-off mode-switch offset (MIT_ALL→MOVE_J).
 - A continuous gripper stream is stopped on every abort, fault and stop, but not on a clean completion — the host decides what the gripper should do after playback.
-- The firmware clamps `joint_follow` targets to the soft limits and slews them with its own joint-follow speed table; `dq` is a velocity reference, not a rate limit.
+- The firmware clamps `joint_follow` targets to the soft limits and slews them with its own joint-follow speed table; `dq` is a velocity reference, not a rate limit. Accelerated playback (`speed > 1`) is preflighted against that table so the streamed reference stays trackable (see Accelerated playback).
 - Set the mounting vector to match the physical installation. A wrong gravity vector makes `joint_follow` compensation push the arm the wrong way; the value stays in RAM until power-off or another tool changes it.
 - Check the workspace before playback: the approach to the first sample and the final hold are real motions.
 

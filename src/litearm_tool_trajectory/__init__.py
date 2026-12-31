@@ -6,7 +6,13 @@ from .mounting import (
     gravity_for_mount,
     parse_gravity,
 )
-from .playback import PlaybackError, PlaybackStats, play
+from .playback import (
+    DEFAULT_MAX_JOINT_SPEED,
+    PlaybackError,
+    PlaybackStats,
+    max_playback_speed,
+    play,
+)
 from .recording import RecordingError, record
 from .trajectory import (
     MAX_GRASP_FORCE_N,
@@ -38,6 +44,8 @@ __all__ = [
     "PlaybackError",
     "PlaybackStats",
     "play",
+    "DEFAULT_MAX_JOINT_SPEED",
+    "max_playback_speed",
     "MOUNT_PRESETS",
     "MountingError",
     "gravity_for_mount",

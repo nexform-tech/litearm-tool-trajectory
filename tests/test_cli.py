@@ -214,6 +214,57 @@ def test_play_passes_hold_mode_and_duration_to_the_engine(
     assert captured["hold_s"] == 0.7
 
 
+def test_play_speed_limit_arguments_parse() -> None:
+    parser = _build_parser()
+
+    args = parser.parse_args(["play", "t.jsonl"])
+    assert args.max_joint_speed is None
+    assert args.clamp_speed is False
+
+    args = parser.parse_args([
+        "play", "t.jsonl", "--speed", "2", "--max-joint-speed", "4,5.5",
+        "--clamp-speed",
+    ])
+    assert args.speed == 2.0
+    assert args.max_joint_speed == [4.0, 5.5]
+    assert args.clamp_speed is True
+
+    for bad in ("0", "-1", "nan", "inf", "1,x", "", ","):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["play", "t.jsonl", "--max-joint-speed", bad])
+
+
+def test_play_passes_speed_limits_to_the_engine(
+        tmp_path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv(
+        "LITEARM_TOOL_TRAJECTORY_CONFIG", str(tmp_path / "missing.json"))
+    path = write_trajectory(tmp_path)
+    captured: dict = {}
+
+    class DummyArm:
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli_mod, "_open_arm", lambda *a, **k: DummyArm())
+
+    def fake_play(*args, **kwargs):
+        captured.update(kwargs)
+        return PlaybackStats(frames=3, late_ticks=0, elapsed_s=0.0,
+                             effective_speed=1.5)
+
+    monkeypatch.setattr(cli_mod, "play", fake_play)
+
+    assert main([
+        "play", path, "--speed", "2", "--max-joint-speed", "8,8",
+        "--clamp-speed",
+    ]) == 0
+
+    assert captured["speed"] == 2.0
+    assert captured["max_joint_speed"] == [8.0, 8.0]
+    assert captured["clamp_speed"] is True
+    assert "speed clamped: 2x -> 1.5x" in capsys.readouterr().out
+
+
 def test_mount_arguments_parse_and_are_mutually_exclusive() -> None:
     parser = _build_parser()
 

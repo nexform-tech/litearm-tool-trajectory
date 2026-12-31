@@ -6,7 +6,7 @@ litearm-tool-trajectory 录制 LiteArm 关节轨迹，并通过固件的 joint-f
 
 ## 状态
 
-录制、存储与回放、可选的夹爪事件、可选的连续夹爪通道，以及可配置的回放末尾稳定窗口/follow 保持均已实现。CLI（`record`、`play`、`info`）与 Python API 共用同一种 JSON Lines 轨迹格式。
+录制、存储与回放、可选的夹爪事件、可选的连续夹爪通道、可配置的回放末尾稳定窗口/follow 保持，以及带可跟踪性预检的倍速回放均已实现。CLI（`record`、`play`、`info`）与 Python API 共用同一种 JSON Lines 轨迹格式。
 
 ## 依赖
 
@@ -51,7 +51,13 @@ follow 保持只在帧持续到达期间有效。`--hold-duration` 用尽、回�
 
 使用 `--hold-mode move` 回到旧行为：先以零速度流式保持 `--settle` 秒（默认 0.2），再用 `movej_sync`（无则 `movej`）保持在最后一个目标。
 
-可用 `--no-approach`、`--no-hold`、`--kp`、`--kd`（标量或逐关节值）、`--loops`、`--settle`、`--hold-mode`、`--hold-duration`、`--disable-after` 调整行为。发生故障或夹爪动作失败后不会再发最终保持。
+可用 `--no-approach`、`--no-hold`、`--kp`、`--kd`（标量或逐关节值）、`--loops`、`--settle`、`--hold-mode`、`--hold-duration`、`--max-joint-speed`、`--clamp-speed`、`--disable-after` 调整行为。发生故障或夹爪动作失败后不会再发最终保持。
+
+#### 倍速回放（`--speed > 1`）
+
+`--speed` / `play(speed=...)` 会压缩时间轴、把 `dq` 速度前馈乘以 `speed`、把连续夹爪通道的开度速率乘以 `speed`，并把离散夹爪事件移到缩放后的时刻；轨迹数据本身不变。1× 及以下保持原有的不预检行为。大于 1× 时引擎会先按固件 joint-follow 速度上限（`jp->jf_vel_max`，0x26 item31）做可跟踪性预检：每个关节的峰值速度 —— 取记录的 `dq` 与相邻样本割线速度中的较大者 —— 乘以 `speed` 不得超过其上限，因为比固件 slew 还快的参考会抄近路、切过从未示教过的位置。默认上限是 7 关节 LiteArm 固件 1.14.3+ 的出厂默认值 `DEFAULT_MAX_JOINT_SPEED = (6.283, 6.283, 5.864, 5.864, 20.944, 20.944, 20.944)` rad/s；若该机 `jf_vel_max` 速度表被调过或固件更旧，用 `--max-joint-speed` / `play(max_joint_speed=...)`（标量或逐关节值）覆盖。关节数不是 7 且未显式给出上限的轨迹不做倍速预检。
+
+不可跟踪的倍速会在任何运动前以结构化的 `PlaybackError` 拒绝（`stage="precondition"`、`joint_index`（0 基）、`joint_speed`、`speed_limit`、`requested_speed`、`max_speed`）。传 `--clamp-speed` / `play(clamp_speed=True)` 时，若可跟踪的最大倍速仍不低于实时，则改为以该倍速回放；若录音本身的峰值速度在 1× 就已超限，则两种方式都会拒绝（夹取不会让回放慢于 1×，因为 1× 及以下不做预检）。日志、CLI 输出和 `PlaybackStats.effective_speed` 会报告实际使用的倍速。`max_playback_speed(trajectory, max_joint_speed=...)` 可在不回放的情况下查询该最大倍速（无运动或未知上限时为 `math.inf`）。
 
 #### 夹爪事件（Python API）
 
@@ -154,7 +160,7 @@ finally:
 - follow 保持（以及 move 模式的稳定窗口）只在完整跑完且 `hold=True` 时发送。流式阶段被打断则跳过并仍发安全保持动作；follow 保持被打断则只是结束保持。夹爪事件期间机械臂仍按流式频率接收零速度保持帧，固件不会掉出 joint-follow。
 - 有限时长的 follow 保持不是持续持位：回放器返回后固件回落到 fail-soft 持位，臂会在重力下下坠。需要伺服保持无限延续的 API 调用方传 `hold_s=None` 并通过 `stop_event` 结束，或自己继续重发 `joint_follow`；回放后再发固件 `movej` 的宿主应预期一次 MIT_ALL→MOVE_J 模式切换偏移。
 - 连续夹爪流在任何中止、故障与停止时都会被 `stop()`，但正常完成时不会——回放结束后夹爪如何动作由宿主决定。
-- 固件会把 `joint_follow` 的目标钳到软限位，并按自己的 joint-follow 速度表平滑；`dq` 是速度参考，不是限速。
+- 固件会把 `joint_follow` 的目标钳到软限位，并按自己的 joint-follow 速度表平滑；`dq` 是速度参考，不是限速。倍速回放（`speed > 1`）会先按该速度表做可跟踪性预检，保证流式下发的参考固件跟得上（见“倍速回放”）。
 - 重力向量必须与真实安装方式一致；错误的向量会让 `joint_follow` 的重力补偿把臂推向错误方向。该值保存在 RAM，直到断电或被其它工具改写。
 - 回放前确认工作空间：移到第一个样本和最后保持都是真实运动。
 

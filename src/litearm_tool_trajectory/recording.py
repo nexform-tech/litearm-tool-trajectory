@@ -71,6 +71,7 @@ def record(
     sleep: Callable[[float], None] = time.sleep,
     disable_after: bool = False,
     gravity: Sequence[float] | None = None,
+    on_sample: Callable[[Sample], None] | None = None,
 ) -> Trajectory:
     """Record joint states until ``duration`` elapses or Ctrl+C is pressed.
 
@@ -86,6 +87,14 @@ def record(
         disable_after: Disable the arm afterwards if this call enabled it.
         gravity: Optional base-frame gravity vector for the mounting; written
             to the firmware (RAM only) before recording starts.
+        on_sample: Optional callback invoked inline for every captured
+            ``Sample``, with ``Sample.t`` on the trajectory clock. Hosts use
+            it to capture other channels (e.g. gripper opening/force
+            telemetry) on the same timestamps. Keep it fast: it runs on the
+            sampling loop. An exception aborts the recording and the partial
+            trajectory is attached to ``RecordingError``. The returned
+            trajectory still contains joint samples only; attach the captured
+            channel with ``Trajectory.with_gripper_samples()``.
 
     Returns:
         The recorded trajectory (``source="zero_g"`` or ``"stream"``).
@@ -104,6 +113,8 @@ def record(
             raise ValueError("duration must be a positive number")
     if not (math.isfinite(frame_timeout) and frame_timeout > 0.0):
         raise ValueError("frame_timeout must be a positive number")
+    if on_sample is not None and not callable(on_sample):
+        raise ValueError("on_sample must be callable")
     if gravity is not None:
         gravity = validate_gravity(gravity)
 
@@ -169,6 +180,8 @@ def record(
                         last_stamp = stamp
                         samples.append(Sample(
                             t=max(0.0, stamp - first_stamp), q=q, dq=dq))
+                        if on_sample is not None:
+                            on_sample(samples[-1])
                         deadline = pace(deadline)
                 except KeyboardInterrupt:
                     pass

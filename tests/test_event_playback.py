@@ -109,6 +109,7 @@ def test_play_holds_current_pose_while_grasping() -> None:
         rate_hz=100.0,
         approach=False,
         settle_s=0.0,
+        hold_mode="move",
         gripper=gripper,
         clock=clock,
         sleep=clock.sleep,

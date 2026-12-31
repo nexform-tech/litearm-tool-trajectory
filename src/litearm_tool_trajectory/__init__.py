@@ -12,10 +12,12 @@ from .trajectory import (
     MAX_GRASP_FORCE_N,
     MAX_GRIPPER_EVENTS,
     GripperEvent,
+    GripperSample,
     Sample,
     Trajectory,
     TrajectoryFormatError,
     validate_events,
+    validate_gripper_samples,
 )
 
 __version__ = "0.1.0"
@@ -26,9 +28,11 @@ __all__ = [
     "Trajectory",
     "TrajectoryFormatError",
     "GripperEvent",
+    "GripperSample",
     "MAX_GRASP_FORCE_N",
     "MAX_GRIPPER_EVENTS",
     "validate_events",
+    "validate_gripper_samples",
     "RecordingError",
     "record",
     "PlaybackError",

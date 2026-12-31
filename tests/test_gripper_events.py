@@ -41,7 +41,8 @@ def test_events_select_format_version_2_and_sort_by_sample_index() -> None:
         GripperEvent(0, "grasp", 12.0),
     ])
 
-    assert trajectory.version == FORMAT_VERSION == 2
+    assert trajectory.version == 2
+    assert FORMAT_VERSION == 3
     assert trajectory.events == (
         GripperEvent(0, "grasp", 12.0),
         GripperEvent(2, "release"),

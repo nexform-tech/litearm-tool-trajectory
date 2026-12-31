@@ -20,7 +20,10 @@ from .mounting import (
     save_config_gravity,
 )
 from .playback import (
+    DEFAULT_HOLD_MODE,
+    DEFAULT_HOLD_S,
     DEFAULT_SETTLE_S,
+    HOLD_MODES,
     MIN_STREAM_RATE_HZ,
     PlaybackError,
     play,
@@ -147,6 +150,10 @@ def _print_trajectory(trajectory: Trajectory) -> None:
         print(f"  firmware: {trajectory.firmware}")
     if trajectory.events:
         print(f"  events: {len(trajectory.events)}")
+    if trajectory.gripper_samples:
+        openings = [s.opening_mm for s in trajectory.gripper_samples]
+        print(f"  gripper samples: {len(trajectory.gripper_samples)} "
+              f"(opening {min(openings):.1f}-{max(openings):.1f} mm)")
 
 
 def _cmd_record(args: argparse.Namespace) -> int:
@@ -217,6 +224,8 @@ def _cmd_play(args: argparse.Namespace) -> int:
             hold=not args.no_hold,
             hold_speed=args.hold_speed,
             settle_s=args.settle,
+            hold_mode=args.hold_mode,
+            hold_s=args.hold_s,
             disable_after=args.disable_after,
             gravity=gravity,
         )
@@ -318,7 +327,20 @@ def _build_parser() -> argparse.ArgumentParser:
                      default=DEFAULT_SETTLE_S,
                      help="seconds to keep streaming the last reference before "
                           f"the hold move (default: {DEFAULT_SETTLE_S:g}; "
-                          "0 disables)")
+                          "0 disables; move mode only)")
+    ply.add_argument("--hold-mode", choices=HOLD_MODES,
+                     default=DEFAULT_HOLD_MODE,
+                     help="end-of-playback strategy: 'follow' keeps streaming "
+                          "zero-velocity joint_follow and skips the movej "
+                          "hand-off (avoids endpoint ringing); 'move' settles "
+                          "and issues a final movej hold "
+                          f"(default: {DEFAULT_HOLD_MODE})")
+    ply.add_argument("--hold-duration", dest="hold_s",
+                     type=_non_negative_float, default=DEFAULT_HOLD_S,
+                     help="seconds to hold in the default --hold-mode follow "
+                          f"(default: {DEFAULT_HOLD_S:g}; 0 skips the hold; "
+                          "afterwards the firmware falls back to fail-soft "
+                          "and the arm may sag)")
     ply.add_argument("--disable-after", action="store_true",
                      help="disable the arm afterwards if this tool enabled it")
     _add_mount_args(ply)
